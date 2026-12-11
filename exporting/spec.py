@@ -1226,18 +1226,24 @@ def _files_for_sequence(pattern):
     return [path for path in matches if os.path.isfile(path)]
 
 
+def output_frame_count(count, fps, source_fps, speed=1.0):
+    """Frames a plain export writes for ``count`` source frames.
+
+    The selected range lasts ``count / source_fps / speed`` seconds and is
+    resampled to ``fps``, exactly like the original VideoCropper export.
+    """
+    speed = abs(float(speed or 1.0))
+    if speed <= 0:
+        raise RuntimeError('Output specification has invalid playback speed.')
+    seconds = Fraction(int(count)) / Fraction(source_fps) / Fraction(speed).limit_denominator(100000)
+    return max(1, int(round(seconds * Fraction(fps))))
+
+
 def _expected_movie_frames(spec, context):
     if spec.stage != 'source' or context.get('managed_movie'):
         return spec.count
-    speed = abs(float(context.get('speed', 1.0)))
-    if speed <= 0:
-        raise RuntimeError('Output specification has invalid playback speed.')
-    expected = max(1, int(round(
-        spec.count * float(Fraction(spec.fps)) /
-        float(Fraction(spec.source_fps)) / speed)))
-    if not (context.get('tracking_enabled') or context.get('burnin')):
-        expected = min(expected, spec.count)
-    return expected
+    return output_frame_count(spec.count, spec.fps, spec.source_fps,
+                              context.get('speed', 1.0))
 
 
 def _verify_movie_with_ffmpeg(spec, ffmpeg, context, interrupted=None,
@@ -1265,8 +1271,7 @@ def _verify_movie_with_ffmpeg(spec, ffmpeg, context, interrupted=None,
     except (KeyError, TypeError, ValueError):
         raise RuntimeError('FFmpeg did not report a completed frame count.')
     expected = _expected_movie_frames(spec, context)
-    tolerance = max(1, int(round(expected * 0.02)))
-    if abs(frames - expected) > tolerance:
+    if abs(frames - expected) > 1:
         raise RuntimeError('Output has {} frames, expected about {}.'.format(
             frames, expected))
     return {'status': 'verified', 'verification': 'ffmpeg-decode',
@@ -1288,9 +1293,10 @@ def verify_output(spec, ffprobe=None, ffmpeg=None, interrupted=None,
     """
     if spec.sequence:
         files = _files_for_sequence(spec.path)
-        if len(files) != spec.count:
+        expected = _expected_movie_frames(spec, spec.to_context())
+        if len(files) != expected:
             raise RuntimeError('Image sequence: expected {} frames, found {}.'.format(
-                spec.count, len(files)))
+                expected, len(files)))
         if any(os.path.getsize(path) <= 0 for path in files):
             raise RuntimeError('Image sequence contains empty files.')
         result = {'status': 'verified', 'kind': 'sequence',

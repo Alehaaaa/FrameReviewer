@@ -22,7 +22,7 @@ from ..media import missing_placeholder
 from ..core import utils
 from ..viewer import tracking
 from .. import style
-from .spec import (ExportSpec, verify_output, validate_managed_export,
+from .spec import (ExportSpec, verify_output, output_frame_count, validate_managed_export,
                    managed_input_plan, managed_movie_plan, managed_composite_plan,
                    managed_geometry_plan, managed_composite_geometry_plan,
                    validate_managed_movie_audio, MANAGED_MOVIE_EXTENSIONS,
@@ -195,22 +195,70 @@ class ExportJob(QtCore.QThread):
                 pass
 
     # -- source / filters -------------------------------------------------
+    # Plain exports follow the original VideoCropper timing model: trim the
+    # selected source frames on the input side, retime them by the playback
+    # speed and resample to the export rate. The written frame count is
+    # always output_frame_count(), which verify_output() checks.
+    def _output_frames(self):
+        c = self.ctx
+        return output_frame_count(c['count'], c['fps'], c['source_fps'],
+                                  c.get('speed', 1.0))
+
+    def _selected_sequence_files(self):
+        """One existing file per exported display frame (holes hold)."""
+        c = self.ctx
+        files = self.seq_files
+        numbers = list(c.get('frame_numbers') or [])
+        existing = list(c.get('existing_frame_numbers') or [])
+        start, count = int(c['start']), int(c['count'])
+        if numbers and len(existing) == len(files) and len(numbers) > len(files):
+            by_number = dict(zip(existing, files))
+            chosen, last = [], files[0]
+            for number in numbers[start:start + count]:
+                last = by_number.get(number, last)
+                chosen.append(last)
+        else:
+            chosen = files[start:start + count]
+        if len(chosen) != count:
+            raise RuntimeError('Image sequence has {} frames in the export range, '
+                               'expected {}.'.format(len(chosen), count))
+        return chosen
+
     def _source_args(self):
         c = self.ctx
-        start_ss = ['-ss', '{:.8f}'.format(c['start'] / max(0.001, c['source_fps']))]
+        rate = Fraction(c['source_fps'])
         if self.seq_files:
             if self._input_temp is None:
                 self._input_temp = tempfile.mkdtemp(prefix='framereviewer_export_')
-                playlist = os.path.join(self._input_temp, 'images.ffconcat')
-                with open(playlist, 'w') as handle:
-                    handle.write('ffconcat version 1.0\n')
-                    for frame in self.seq_files:
-                        escaped = os.path.abspath(frame).replace("'", "'\\''")
-                        handle.write("file '{}'\n".format(escaped))
-                        handle.write('duration {:.12f}\n'.format(1.0 / max(0.001, c['source_fps'])))
-            return start_ss + ['-safe', '0', '-f', 'concat', '-i',
-                               os.path.join(self._input_temp, 'images.ffconcat')]
-        return start_ss + ['-i', self.source]
+            playlist = os.path.join(self._input_temp, 'images.ffconcat')
+            duration = 1.0 / float(rate)
+            with open(playlist, 'w') as handle:
+                handle.write('ffconcat version 1.0\n')
+                for frame in self._selected_sequence_files():
+                    escaped = os.path.abspath(frame).replace("'", "'\\''")
+                    handle.write("file '{}'\n".format(escaped))
+                    handle.write('duration {:.12f}\n'.format(duration))
+            return ['-safe', '0', '-f', 'concat', '-i', playlist]
+        if utils.is_image(self.source):
+            return ['-loop', '1', '-framerate', str(rate), '-i', self.source]
+        start = Fraction(int(c['start'])) / rate
+        duration = Fraction(int(c['count'])) / rate
+        return ['-ss', '{:.6f}'.format(float(start)),
+                '-t', '{:.6f}'.format(float(duration)), '-i', self.source]
+
+    def _audio_filters(self):
+        speed = float(self.ctx.get('speed', 1.0) or 1.0)
+        if abs(speed - 1.0) < 1e-6:
+            return []
+        parts, remaining = [], speed
+        while remaining > 2.0:
+            parts.append('atempo=2.0')
+            remaining /= 2.0
+        while remaining < 0.5:
+            parts.append('atempo=0.5')
+            remaining /= 0.5
+        parts.append('atempo={:.8f}'.format(remaining))
+        return parts
 
     def _filters(self, moving=False):
         c = self.ctx
@@ -226,36 +274,56 @@ class ExportJob(QtCore.QThread):
             filters.append('crop={}:{}:{}:{}'.format(w, h, x, y))
         if not moving:
             filters.append('scale={}:{}'.format(c['out_w'], c['out_h']))
-        if c['speed'] != 1.0:
-            filters.append('setpts=PTS/{:.8f}'.format(c['speed']))
         if c.get('burnin') and not moving:
             filters.extend(burnin.ffmpeg_filters(
                 c['burnin'], c.get('burnin_context'), source_start=c['start']))
+        speed = float(c.get('speed', 1.0) or 1.0)
+        filters.append('setpts=(PTS-STARTPTS)/{:.8f}'.format(speed))
+        # Hold the last frame briefly: the final source frame has no known
+        # duration after trimming, so the rate conversion could drop it.
+        # -frames:v then cuts the output to exactly _output_frames().
+        filters.append('tpad=stop_mode=clone:stop_duration=1')
+        filters.append('fps={}'.format(Fraction(c['fps'])))
         return filters
 
     def _output_path(self):
         path = self.ctx['path']
         return path.replace('####', '%04d') if self.ctx['sequence'] else path
 
-    def _final_args(self, src_args, moving=False):
+    def _final_args(self, src_args, moving=False, audio_args=None):
+        """Encode ``src_args`` to the output.
+
+        ``audio_args`` optionally adds a second input carrying the source
+        soundtrack (tracked exports read video from processed frames).
+        """
         c = self.ctx
         replace = '-y' if c.get('overwrite', True) else '-n'
-        args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-xerror',
+        args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error',
                 '-nostdin', replace] + src_args
-        if not moving:
-            args += ['-frames:v', str(c['count'])]
-        filters = self._filters(moving=moving)
-        if filters:
-            args += ['-vf', ','.join(filters)]
-        fps = c['fps']
+        audio_input = None
+        if not c['sequence'] and not self.seq_files and not utils.is_image(self.source):
+            if audio_args:
+                args += audio_args
+                audio_input = 1
+            elif not moving:
+                audio_input = 0
+        args += ['-vf', ','.join(self._filters(moving=moving)),
+                 '-frames:v', str(self._output_frames())]
         if c['sequence']:
-            # One file per frame; an output -r would contradict passthrough
-            # timing (FFmpeg 7+ rejects the pair) and means nothing to stills.
-            args += ['-vsync', '0', '-start_number', '1001',
-                     '-q:v', '2', self._output_path()]
+            args += ['-start_number', '1001', '-q:v', '2', self._output_path()]
+            return args
+        args += ['-map', '0:v:0', '-r', str(Fraction(c['fps'])),
+                 '-c:v', 'libx264', '-crf', '18', '-preset', 'medium',
+                 '-pix_fmt', 'yuv420p']
+        if audio_input is not None:
+            args += ['-map', '{}:a:0?'.format(audio_input)]
+            audio_filters = self._audio_filters()
+            if audio_filters:
+                args += ['-af', ','.join(audio_filters)]
+            args += ['-c:a', 'aac', '-b:a', '192k']
         else:
-            args += ['-r', '{:.8f}'.format(fps), '-c:v', 'libx264', '-crf', '18',
-                     '-preset', 'medium', '-pix_fmt', 'yuv420p', '-an', self._output_path()]
+            args += ['-an']
+        args.append(self._output_path())
         return args
 
     def _execute(self, args):
@@ -1627,9 +1695,13 @@ class ExportJob(QtCore.QThread):
                 raise RuntimeError('FFmpeg raw frame decode failed.')
             self._proc = None
             self.progress.emit(80)
+            audio = None
+            if not self.seq_files and not utils.is_image(self.source):
+                audio = self._source_args()
             self._execute(self._final_args(
-                ['-framerate', '{:.8f}'.format(c['source_fps']), '-start_number', '0',
-                 '-i', os.path.join(tempdir, 'crop_%06d.' + extension)], moving=True))
+                ['-framerate', str(Fraction(c['source_fps'])), '-start_number', '0',
+                 '-i', os.path.join(tempdir, 'crop_%06d.' + extension)],
+                moving=True, audio_args=audio))
         finally:
             if proc is not None and proc.poll() is None:
                 proc.kill()
