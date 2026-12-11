@@ -87,10 +87,29 @@ class _AnchorItem(QtWidgets.QGraphicsItem):
         painter.drawEllipse(QtCore.QPointF(0, 0), r * .4, r * .4)
 
 
+DROP_EXTS = ('.frsession', '.json')
+
+
+def dropped_paths(event):
+    """Local media files, folders, sessions and notes carried by a drag."""
+    mime = event.mimeData()
+    if not mime.hasUrls():
+        return []
+    paths = []
+    for url in mime.urls():
+        path = url.toLocalFile()
+        if not path:
+            continue
+        if (os.path.isdir(path) or utils.is_media(path) or
+                os.path.splitext(path)[1].lower() in DROP_EXTS):
+            paths.append(path)
+    return paths
+
+
 class PlaybackSurface(QtWidgets.QGraphicsView):
     cropChanged = Signal(object)        # QRectF in native pixels, or None
     scrubRequested = Signal(int)        # +/- frame delta from the wheel
-    mediaDropped = Signal(str)          # path dropped onto the viewport
+    mediaDropped = Signal(object)       # local paths dropped onto the viewport
     importRequested = Signal()          # placeholder button clicked
     drawingChanged = Signal(int)        # number of strokes on the current frame
     annotationFramesChanged = Signal(object)
@@ -309,27 +328,17 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
                                (self.height() - size.height()) // 2)
 
     # -- drag and drop ----------------------------------------------------
-    def _dropped_path(self, event):
-        mime = event.mimeData()
-        if not mime.hasUrls():
-            return None
-        for url in mime.urls():
-            path = url.toLocalFile()
-            if path and os.path.splitext(path)[1].lower() in (utils.IMAGE_EXTS + utils.VIDEO_EXTS):
-                return path
-        return None
-
     def dragEnterEvent(self, event):
-        event.acceptProposedAction() if self._dropped_path(event) else event.ignore()
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
 
     def dragMoveEvent(self, event):
-        event.acceptProposedAction() if self._dropped_path(event) else event.ignore()
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
 
     def dropEvent(self, event):
-        path = self._dropped_path(event)
-        if path:
+        paths = dropped_paths(event)
+        if paths:
             event.acceptProposedAction()
-            self.mediaDropped.emit(path)
+            self.mediaDropped.emit(paths)
         else:
             event.ignore()
 

@@ -62,20 +62,17 @@ def ffmpeg_still(ffmpeg, path, size=None):
     args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', path,
             '-frames:v', '1']
     if size:
-        args += ['-vf', 'scale={}:{}'.format(*size)]
-    args += ['-pix_fmt', 'bgra', '-f', 'rawvideo', 'pipe:1']
-    probe_size = size
-    if probe_size is None:
-        reader = QtGui.QImageReader(path)
-        probe = reader.size()
-        if not probe.isValid():
-            return QtGui.QImage()
-        probe_size = (probe.width(), probe.height())
+        args += ['-vf', 'scale={}:{}'.format(*size),
+                 '-pix_fmt', 'bgra', '-f', 'rawvideo', 'pipe:1']
+    else:  # unknown size: let FFmpeg hand back a PNG
+        args += ['-f', 'image2pipe', '-c:v', 'png', 'pipe:1']
     kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                   env=media_environment())
     kwargs.update(_no_window_kwargs())
     data = subprocess.run(args, timeout=60, **kwargs).stdout
-    width, height = probe_size
+    if not size:
+        return QtGui.QImage.fromData(data, 'PNG')
+    width, height = size
     if len(data) < width * height * 4:
         return QtGui.QImage()
     return QtGui.QImage(data, width, height, width * 4,
@@ -100,6 +97,16 @@ def read_image(path, size, ffmpeg=None):
         except (OSError, subprocess.SubprocessError):
             pass
     return QtGui.QImage()
+
+
+def placeholder_image(policy, size):
+    """Slate shown for an intentional sequence hole (black/checker/error)."""
+    from ..media.missing_placeholder import raster_placeholder
+    width, height = size
+    data = raster_placeholder(policy if policy in ('black', 'checker', 'error')
+                              else 'black', width, height, 4)
+    return QtGui.QImage(data, width, height, width * 4,
+                        QtGui.QImage.Format_RGBA8888).copy()
 
 
 class _MovieDecoder(threading.Thread):
@@ -162,6 +169,8 @@ class _MovieDecoder(threading.Thread):
                     self._proc.wait(timeout=2)
                 except subprocess.SubprocessError:
                     pass
+                if self._proc.stdout is not None:
+                    self._proc.stdout.close()
             self.cache._decoder_finished(self)
 
 
@@ -175,12 +184,13 @@ class FrameCache(QtCore.QObject):
     def __init__(self, ffmpeg, frame_count, fps, width, height, files=None,
                  movie=None, budget_mb=DEFAULT_CACHE_MB,
                  decode_width=DEFAULT_DECODE_WIDTH, mode=CACHE_LOOKAHEAD,
-                 workers=4, parent=None):
+                 workers=4, missing_policy='black', parent=None):
         super().__init__(parent)
         self.ffmpeg = ffmpeg
         self.frame_count = max(1, int(frame_count))
         self.fps = max(0.001, float(fps))
-        self.files = list(files or [])       # one path per display frame
+        self.files = list(files or [])       # one path (or None: hole) per frame
+        self.missing_policy = missing_policy
         self.movie = movie
         self.size = decode_size(width, height, int(decode_width))
         self.frame_bytes = self.size[0] * self.size[1] * 4
@@ -357,9 +367,13 @@ class FrameCache(QtCore.QObject):
                 self._queued.discard(frame)
             if frame in self._frames:
                 continue
-            image = read_image(self.files[frame], self.size, self.ffmpeg)
-            if image.isNull():
-                image = self._unreadable(frame)
+            path = self.files[frame]
+            if path is None:
+                image = placeholder_image(self.missing_policy, self.size)
+            else:
+                image = read_image(path, self.size, self.ffmpeg)
+                if image.isNull():
+                    image = self._unreadable(frame)
             self._deliver(generation, frame, image)
 
     def _unreadable(self, frame):
@@ -402,9 +416,7 @@ class FrameCache(QtCore.QObject):
             if frame is None:
                 self.failed.emit(image)
                 continue
-            if self.movie and generation != self._generation:
-                # Frames from a replaced decoder are still correct frames.
-                pass
+            # Frames from a replaced decoder are still correct frames.
             self._frames[frame] = image
             ready.append(frame)
         self._evict(self.wanted())

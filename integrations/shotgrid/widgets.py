@@ -14,12 +14,10 @@ hot reload can refuse cleanly if a query will not stop.
 from __future__ import absolute_import
 
 import html
-import hashlib
 import os
 
 from ...core.qtcompat import QtCore, QtGui, QtWidgets, Signal
 from . import client as shotgrid
-from .outbox import ShotGridOutbox, OutboxBusy, OutboxConflict
 from ... import style
 
 ENTITY_ROLE = QtCore.Qt.UserRole
@@ -92,16 +90,11 @@ class ShotGridPanel(QtWidgets.QWidget):
     """Side-pane browser. ``load_path(path)`` is called to load a resolved movie."""
 
     def __init__(self, load_path, settings, parent=None, queue_playlist=None,
-                 link_version=None, review_context=None, on_published=None):
+                 link_version=None):
         super(ShotGridPanel, self).__init__(parent)
         self._load_path = load_path
         self._queue_playlist = queue_playlist  # callback(list_of_paths) -> None
         self._link_version = link_version
-        self._review_context = review_context
-        self._on_published = on_published
-        self._outbox = None
-        self._publishing = False
-        self._conflict_busy = False
         self._closed = False
         self._settings = settings  # the shared FrameReviewer Settings wrapper
         # Clean up plaintext keys stored by versions predating session auth.
@@ -202,50 +195,6 @@ class ShotGridPanel(QtWidgets.QWidget):
         self.notes_view.setMinimumHeight(120)
         notes.addWidget(self.notes_view)
 
-        # Explicit asynchronous publication: queue first; a second user
-        # confirmation triggers network writes. Browsing never mutates Flow.
-        outbox = section('Review Publishing')
-        self.outbox_summary = QtWidgets.QLabel('Connect to access the offline outbox.')
-        self.outbox_summary.setWordWrap(True)
-        outbox.addWidget(self.outbox_summary)
-        self.outbox_list = QtWidgets.QListWidget()
-        self.outbox_list.setObjectName('frameReviewerShotGridOutbox')
-        self.outbox_list.setMinimumHeight(75)
-        self.outbox_list.setMaximumHeight(140)
-        outbox.addWidget(self.outbox_list)
-        self.enqueue_note_btn = QtWidgets.QPushButton('Queue Selected Review Note…')
-        self.enqueue_note_btn.setToolTip(
-            'Select a typed review note in Review; link the loaded Version first')
-        self.enqueue_note_btn.clicked.connect(self._queue_selected_review_note)
-        outbox.addWidget(self.enqueue_note_btn)
-        status_row = QtWidgets.QHBoxLayout()
-        self.outbox_status_code = QtWidgets.QLineEdit()
-        self.outbox_status_code.setPlaceholderText('Version status code')
-        self.outbox_status_code.setToolTip(
-            'Studio-defined ShotGrid Version status code (e.g. rev or apr)')
-        self.enqueue_status_btn = QtWidgets.QPushButton('Queue Status…')
-        self.enqueue_status_btn.clicked.connect(self._queue_version_status)
-        status_row.addWidget(self.outbox_status_code, 1)
-        status_row.addWidget(self.enqueue_status_btn)
-        outbox.addLayout(status_row)
-        queue_actions = QtWidgets.QHBoxLayout()
-        self.publish_btn = QtWidgets.QPushButton('Sync Queued Changes…')
-        self.publish_btn.clicked.connect(self._publish_outbox)
-        self.retry_outbox_btn = QtWidgets.QPushButton('Retry')
-        self.retry_outbox_btn.clicked.connect(self._retry_outbox_item)
-        self.inspect_conflict_btn = QtWidgets.QPushButton('Inspect Conflict…')
-        self.inspect_conflict_btn.setToolTip(
-            'Fetch the authoritative remote Version/Note and explicitly choose a local resolution')
-        self.inspect_conflict_btn.clicked.connect(self._inspect_outbox_conflict)
-        self.discard_outbox_btn = QtWidgets.QPushButton('Discard')
-        self.discard_outbox_btn.clicked.connect(self._discard_outbox_item)
-        for control in (self.publish_btn, self.retry_outbox_btn,
-                        self.inspect_conflict_btn, self.discard_outbox_btn):
-            queue_actions.addWidget(control)
-        outbox.addLayout(queue_actions)
-        self.outbox_list.currentItemChanged.connect(
-            lambda *_: self._update_outbox_buttons())
-
         column.addStretch(1)
 
     # ------------------------------------------------------- connection
@@ -297,15 +246,6 @@ class ShotGridPanel(QtWidgets.QWidget):
         self._settings.set('shotgrid/script_name', values['script_name'])
         self._settings.remove('shotgrid/api_key')
         self._settings.remove('shotgrid/remember')
-        try:
-            digest = hashlib.sha256(self._site.encode('utf-8')).hexdigest()[:20]
-            path = os.path.join(os.path.expanduser('~'), '.framereviewer',
-                                'shotgrid', 'outbox-' + digest + '.json')
-            self._outbox = ShotGridOutbox(path, site=self._site)
-        except (OSError, ValueError, TypeError) as exc:
-            self._outbox = None
-            self.outbox_summary.setText('Outbox unavailable: {}'.format(exc))
-        self._refresh_outbox()
         self._refresh_connection_state()
         self._load_projects()
 
@@ -318,12 +258,7 @@ class ShotGridPanel(QtWidgets.QWidget):
         # A late projects/versions/notes/thumbnail/connect response must never
         # repopulate a disconnected panel or resurrect an old SG connection.
         self._connection_generation += 1
-        self._bump('publish')
-        self._bump('conflict')
-        self._publishing = False
-        self._conflict_busy = False
         self.sg = None
-        self._outbox = None
         self._site = ''
         self._project = self._shot = self._version = None
         for combo in (self.project_combo, self.sequence_combo, self.shot_combo):
@@ -335,7 +270,6 @@ class ShotGridPanel(QtWidgets.QWidget):
         self.summary_lbl.clear()
         self.thumb_lbl.clear()
         self._refresh_connection_state()
-        self._refresh_outbox()
 
     # ----------------------------------------------------------- queries
     def _load_projects(self):
@@ -533,340 +467,6 @@ class ShotGridPanel(QtWidgets.QWidget):
         self.load_btn.setEnabled(self.sg is not None)
 
     # ----------------------------------------------------- offline publication
-    def _selected_outbox_id(self):
-        item = self.outbox_list.currentItem()
-        return item.data(ENTITY_ROLE) if item is not None else None
-
-    def _refresh_outbox(self):
-        selected_id = self._selected_outbox_id()
-        self.outbox_list.blockSignals(True)
-        try:
-            self.outbox_list.clear()
-            entries = self._outbox.entries() if self._outbox is not None else ()
-            for entry in reversed(entries):
-                label = '{} · {} · Version {}{}'.format(
-                    entry.kind.title(), entry.state.title(), entry.version_id,
-                    ' · {}'.format(entry.code) if entry.code else '')
-                item = QtWidgets.QListWidgetItem(label)
-                item.setData(ENTITY_ROLE, entry.id)
-                item.setToolTip('Source {} · Version {} · {} · Attempts {}{}'.format(
-                    entry.source_id, entry.version_id, entry.state,
-                    entry.attempts, ' · '+entry.code if entry.code else ''))
-                self.outbox_list.addItem(item)
-                if selected_id == entry.id:
-                    self.outbox_list.setCurrentItem(item)
-            if self._outbox is not None:
-                waiting = len(self._outbox.pending())
-                conflicts = sum(e.state == 'conflict' for e in entries)
-                self.outbox_summary.setText(
-                    '{} queued · {} conflict(s) requiring inspection · {} total'.format(
-                        waiting, conflicts, len(entries)))
-            elif self.sg is None:
-                self.outbox_summary.setText('Connect to access the offline outbox.')
-        finally:
-            self.outbox_list.blockSignals(False)
-        self._update_outbox_buttons()
-
-    def _update_outbox_buttons(self):
-        connected = self.sg is not None and self._outbox is not None
-        self.enqueue_note_btn.setEnabled(connected)
-        self.enqueue_status_btn.setEnabled(connected)
-        self.outbox_status_code.setEnabled(connected)
-        self.publish_btn.setEnabled(connected and not self._publishing and
-                                    not self._conflict_busy
-                                    and bool(self._outbox.pending()))
-        entry_id = self._selected_outbox_id()
-        entry = self._outbox.get(entry_id) if connected and entry_id else None
-        self.retry_outbox_btn.setEnabled(bool(entry and entry.state == 'failed'
-                                               and not self._conflict_busy
-                                               and not self._publishing))
-        self.inspect_conflict_btn.setEnabled(bool(entry and entry.state == 'conflict'
-                                                   and not self._conflict_busy
-                                                   and not self._publishing))
-        self.discard_outbox_btn.setEnabled(bool(entry and entry.state != 'done'
-                                                 and not self._conflict_busy
-                                                 and not self._publishing))
-
-    def _selected_local_review(self):
-        if not (self._review_context and self._version and self._outbox):
-            raise ValueError('Load a ShotGrid Version and select a review note first.')
-        source, document, selected_id = self._review_context()
-        if source is None or document is None:
-            raise ValueError('Open media and review records before publishing.')
-        remote = (source.metadata or {}).get('shotgrid') or {}
-        if (remote.get('version_id') != self._version.get('id') or
-                remote.get('site') != self._outbox.site):
-            raise ValueError('The active media is not linked to this ShotGrid Version.')
-        return source, document, selected_id
-
-    def _queue_selected_review_note(self):
-        try:
-            source, document, selected_id = self._selected_local_review()
-            note = document.get(selected_id) if selected_id else None
-            if note is None or not note.body.strip():
-                raise ValueError('Select a review note with a comment in Review.')
-            if QtWidgets.QMessageBox.question(
-                    self, 'Queue Review Note',
-                    'Queue this note for publication to the selected Flow Version?\n'
-                    'Nothing will be sent until you select Sync Queued Changes.',
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-            self._outbox.enqueue_review_note(
-                self._version['id'], note, subject='FrameReviewer',
-                project_id=self._project['id'] if self._project else None,
-                entity={'type': 'Shot', 'id': self._shot['id']}
-                if self._shot else None)
-            self._refresh_outbox()
-        except (ValueError, TypeError, OSError, OutboxBusy, OutboxConflict) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Cannot queue review note', str(exc))
-
-    def _queue_version_status(self):
-        try:
-            source, _doc, _selected_id = self._selected_local_review()
-            code = self.outbox_status_code.text().strip()
-            if not code:
-                raise ValueError('Enter a studio-defined Version status code.')
-            if QtWidgets.QMessageBox.question(
-                    self, 'Queue Version Status',
-                    'Queue a status change for the selected Flow Version?\n'
-                    'The change will only be sent when you sync the outbox.',
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-            self._outbox.enqueue_status(
-                source.id, self._version['id'], code,
-                expected_status=self._version.get('sg_status_list'),
-                project_id=self._project['id'] if self._project else None,
-                entity={'type': 'Shot', 'id': self._shot['id']}
-                if self._shot else None)
-            self._refresh_outbox()
-        except (ValueError, TypeError, OSError, OutboxBusy, OutboxConflict) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Cannot queue Version status', str(exc))
-
-    def _publish_outbox(self):
-        if (self._closed or self._publishing or self._conflict_busy or self.sg is None or
-                self._outbox is None):
-            return
-        pending = self._outbox.pending()
-        if not pending:
-            return
-        confirmed_box, confirmed_sg = self._outbox, self.sg
-        if QtWidgets.QMessageBox.question(
-                self, 'Publish to Flow / ShotGrid',
-                'Publish up to {} queued change(s) to the remote server?\n'
-                'This may create Notes or change Version status.'.format(
-                    min(len(pending), 10)),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-            return
-        # A modal prompt runs its own event loop. Disconnect/shutdown may have
-        # happened during confirmation, so never launch a worker against an
-        # obsolete or now-None client/outbox.
-        if (self._closed or self._outbox is not confirmed_box or
-                self.sg is not confirmed_sg):
-            return
-        self._publishing = True
-        self.publish_btn.setEnabled(False)
-        self.outbox_summary.setText('Synchronizing queued review changes…')
-        box, sg = self._outbox, self.sg
-        generation = self._bump('publish')
-        version_id = self._version.get('id') if self._version else None
-        source_id = None
-        if self._review_context is not None:
-            try:
-                source, _document, _selected = self._review_context()
-                source_id = source.id if source is not None else None
-            except (AttributeError, TypeError, ValueError):
-                # The outbox can contain older sources, independent of current
-                # scene state. Do not prevent a confirmed durable publication.
-                pass
-        def still_current():
-            return (not self._closed and self._req.get('publish') == generation
-                    and self._outbox is box and self.sg is sg)
-        def same_view():
-            if (self._version.get('id') if self._version else None) != version_id:
-                return False
-            if self._review_context is not None:
-                try:
-                    current, _document, _selected = self._review_context()
-                    if (current.id if current is not None else None) != source_id:
-                        return False
-                except (AttributeError, TypeError, ValueError):
-                    return False
-            return True
-        self._run('publish', lambda: box.publish(sg, limit=10),
-                  lambda report: self._on_outbox_published(report,
-                                                          refresh_notes=same_view())
-                  if still_current() else None,
-                  lambda message: self._on_outbox_publish_failed(message)
-                  if still_current() else None)
-
-    def _on_outbox_published(self, report, refresh_notes=True):
-        self._publishing = False
-        self._refresh_outbox()
-        self.outbox_summary.setText(
-            '{} published · {} retrying · {} conflict(s) · {} failed'.format(
-                report.succeeded, report.retried, report.conflicts, report.failed))
-        if refresh_notes and self._version is not None:
-            self._load_notes(self._version)
-        if self._on_published is not None and self._outbox is not None:
-            self._on_published(report, self._outbox)
-
-    def _on_outbox_publish_failed(self, message):
-        self._publishing = False
-        self._refresh_outbox()
-        self.outbox_summary.setText('Sync not completed: {}'.format(
-            html.escape(str(message))))
-
-    def _retry_outbox_item(self):
-        if self._closed or self._conflict_busy or self._publishing:
-            return
-        item_id = self._selected_outbox_id()
-        if item_id and self._outbox is not None:
-            try:
-                self._outbox.retry_now(item_id)
-                self._refresh_outbox()
-            except (OSError, ValueError, OutboxBusy, OutboxConflict) as exc:
-                self.outbox_summary.setText('Retry unavailable: {}'.format(exc))
-
-    def _discard_outbox_item(self):
-        if self._closed or self._conflict_busy or self._publishing:
-            return
-        item_id = self._selected_outbox_id()
-        if item_id is None or self._outbox is None:
-            return
-        if QtWidgets.QMessageBox.question(
-                self, 'Discard Queued Change',
-                'Discard this unpublished change from the local outbox?',
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-            return
-        try:
-            self._outbox.discard(item_id)
-            self._refresh_outbox()
-        except (OSError, ValueError, OutboxBusy) as exc:
-            self.outbox_summary.setText('Could not discard: {}'.format(exc))
-
-    def _inspect_outbox_conflict(self):
-        """Read remote Version/Note on a worker; never publish on inspection."""
-        if (self._closed or self._conflict_busy or self._publishing or
-                self.sg is None or self._outbox is None):
-            return
-        job_id = self._selected_outbox_id()
-        entry = self._outbox.get(job_id) if job_id else None
-        if entry is None or entry.state != 'conflict':
-            return
-        box, sg = self._outbox, self.sg
-        self._conflict_busy = True
-        self._update_outbox_buttons()
-        self.outbox_summary.setText('Checking the current remote Version/Note (read-only)…')
-        token = self._bump('conflict')
-        def current():
-            return (not self._closed and self.sg is sg and self._outbox is box
-                    and self._req.get('conflict') == token)
-        def done(inspection):
-            if not current():
-                return
-            self._conflict_busy = False
-            self._update_outbox_buttons()
-            if (self._selected_outbox_id() != job_id or
-                    box.get(job_id) is None):
-                self._refresh_outbox()
-                return  # item or context switched while network was pending
-            action = self._choose_conflict_resolution(inspection)
-            if action is None or not current():
-                self._refresh_outbox()
-                return
-            if QtWidgets.QMessageBox.question(
-                    self, 'Confirm Local Conflict Resolution',
-                    'Apply "{}" to local Version {} publication?\n\n'
-                    'No remote write will happen now. Requeued changes only '
-                    'publish later after a separate Sync confirmation.'.format(
-                        action, inspection.version_id),
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-            if (not current() or self._selected_outbox_id() != job_id or
-                    self._publishing):
-                return
-            if action == 'discard':
-                try:
-                    box.discard(job_id)  # confirmed local-only discard
-                    self._refresh_outbox()
-                except (OutboxBusy, OutboxConflict, ValueError, OSError):
-                    self.outbox_summary.setText('Outbox changed; inspect again.')
-                return
-            self._conflict_busy = True
-            self._update_outbox_buttons()
-            self.outbox_summary.setText('Rechecking remote state before local resolution…')
-            self._run('conflict',
-                      lambda: box.resolve_conflict(sg, inspection, action),
-                      lambda result: self._resolved_outbox_conflict(result)
-                      if current() else None,
-                      lambda _error: self._conflict_recovery_failed()
-                      if current() else None)
-        self._run('conflict', lambda: box.inspect_conflict(sg, job_id), done,
-                  lambda _error: self._conflict_recovery_failed()
-                  if current() else None)
-
-    def _choose_conflict_resolution(self, inspection):
-        """Show actual fetched data; return no action unless user clicks one."""
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Inspect ShotGrid Conflict · Version {}'.format(
-            inspection.version_id))
-        dialog.resize(560, 380)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        content = QtWidgets.QPlainTextEdit(dialog)
-        content.setReadOnly(True)
-        lines = ['Source: {}'.format(inspection.source_id),
-                 'Remote Version: {}'.format(inspection.version_id),
-                 'Remote status: {}'.format(inspection.remote_status or '(empty)'),
-                 'Publication: {}'.format(inspection.kind)]
-        if inspection.kind == 'status':
-            lines += ['Queued expected status: {}'.format(
-                inspection.expected_status or '(empty)'),
-                'Queued desired status: {}'.format(inspection.local_status)]
-        else:
-            lines += ['Remote tagged Note: {}'.format(inspection.note_relation),
-                      'Remote Note ID: {}'.format(inspection.remote_note_id or '(none)'),
-                      '', 'LOCAL SUBJECT: {}'.format(inspection.local_subject),
-                      'LOCAL COMMENT:', inspection.local_content[:1500],
-                      '', 'REMOTE SUBJECT: {}'.format(inspection.remote_subject),
-                      'REMOTE COMMENT:', inspection.remote_content[:1500]]
-        lines += ['', 'Only a separate, confirmed Sync may write to ShotGrid.',
-                  'The server will be checked again before any local resolution.']
-        content.setPlainText('\n'.join(lines))
-        layout.addWidget(content)
-        choices = QtWidgets.QDialogButtonBox(dialog)
-        choice = [None]
-        labels = {'acknowledge': 'Acknowledge Already Applied',
-                  'requeue': 'Requeue After Verification',
-                  'rebase': 'Rebase Against Remote Status',
-                  'discard': 'Discard Local Change'}
-        for action in inspection.actions:
-            button = choices.addButton(labels[action], QtWidgets.QDialogButtonBox.ActionRole)
-            button.clicked.connect(lambda _checked=False, a=action:
-                                   (choice.__setitem__(0, a), dialog.accept()))
-        choices.addButton(QtWidgets.QDialogButtonBox.Cancel)
-        choices.rejected.connect(dialog.reject)
-        layout.addWidget(choices)
-        return choice[0] if _exec(dialog) == QtWidgets.QDialog.Accepted else None
-
-    def _resolved_outbox_conflict(self, _result):
-        self._conflict_busy = False
-        self._refresh_outbox()
-        self.outbox_summary.setText(
-            'Local conflict resolved. Remote unchanged; Sync needs separate confirmation.')
-
-    def _conflict_recovery_failed(self):
-        # Never present raw ShotGrid exception bodies (may contain API keys).
-        self._conflict_busy = False
-        self._update_outbox_buttons()
-        self.outbox_summary.setText(
-            'Conflict verification failed or remote state changed. '
-            'Check connection, permissions and Version access; inspect again.')
-
     # ----------------------------------------------------- worker plumbing
     def _bump(self, slot):
         self._req[slot] = self._req.get(slot, 0) + 1
@@ -914,11 +514,7 @@ class ShotGridPanel(QtWidgets.QWidget):
     def shutdown(self):
         """Stop every in-flight query with a bounded wait. Returns clean/not."""
         self._closed = True
-        self._publishing = False
-        self._conflict_busy = False
         self._connection_generation += 1
-        self._bump('publish')
-        self._bump('conflict')
         clean = True
         for worker in list(self._workers):
             try:

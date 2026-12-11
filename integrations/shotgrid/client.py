@@ -56,97 +56,9 @@ class RemoteIdentityMismatch(ValueError):
     """Remote Version identity does not match the explicitly queued context."""
 
 
-def _entity_id(value, entity_type):
-    if not isinstance(value, dict) or value.get('type') != entity_type:
-        raise ValueError('Expected a {} entity reference.'.format(entity_type))
-    number = value.get('id')
-    if isinstance(number, bool) or not isinstance(number, int) or number < 1:
-        raise ValueError('Expected a positive {} ID.'.format(entity_type))
-    return number
 
 
-def version_details(sg, version_id, project_id=None, entity=None):
-    """Read the authoritative Version and verify optional project/entity IDs.
 
-    A session Source ID and media filename are *not* ShotGrid Version IDs.
-    Callers must resolve and explicitly provide the actual selected Version id.
-    """
-    if isinstance(version_id, bool) or not isinstance(version_id, int) or version_id < 1:
-        raise ValueError('A positive ShotGrid Version ID is required.')
-    details = sg.find_one('Version', [['id', 'is', version_id]],
-                          ['id', 'project', 'entity', 'sg_status_list'])
-    if not details or details.get('id') != version_id:
-        raise RemoteIdentityMismatch('ShotGrid Version is no longer available.')
-    if project_id is not None:
-        if _entity_id(details.get('project'), 'Project') != project_id:
-            raise RemoteIdentityMismatch('ShotGrid project does not match the queued Version.')
-    if entity is not None:
-        if not isinstance(entity, dict) or details.get('entity') is None:
-            raise RemoteIdentityMismatch('ShotGrid linked entity is missing.')
-        actual = details['entity']
-        if (str(actual.get('type')) != str(entity.get('type')) or
-                actual.get('id') != entity.get('id')):
-            raise RemoteIdentityMismatch('ShotGrid linked entity does not match the queued Version.')
-    return details
-
-
-def find_review_note_by_tag(sg, version_id, tag, page_size=100, max_pages=8):
-    """Find a Note by an exact, durable FrameReviewer tag and Version link.
-
-    Uses standard SG filters and bounded pagination; failure to verify uniqueness
-    must stop publication, never permit an unchecked duplicate create. Return a
-    minimal record, or ``None`` when all pages were checked with no match.
-    """
-    if not isinstance(tag, str) or not tag.startswith('[FrameReviewer-Review:'):
-        raise ValueError('Expected a FrameReviewer review marker.')
-    version = {'type': 'Version', 'id': int(version_id)}
-    if version['id'] < 1 or page_size < 1 or max_pages < 1:
-        raise ValueError('Invalid bounded ShotGrid search parameters.')
-    found = None
-    filters = [['note_links', 'in', [version]], ['content', 'contains', tag]]
-    fields = ['id', 'subject', 'content', 'note_links']
-    for page in range(1, max_pages + 1):
-        rows = sg.find('Note', filters, fields, limit=page_size, page=page)
-        if not isinstance(rows, (list, tuple)):
-            raise RuntimeError('ShotGrid note lookup returned an invalid page.')
-        for entry in rows:
-            if (tag not in str(entry.get('content') or '') or not
-                    any(link.get('type') == 'Version' and link.get('id') == version_id
-                        for link in entry.get('note_links') or [])):
-                continue
-            if not isinstance(entry.get('id'), int) or entry['id'] < 1:
-                raise RuntimeError('ShotGrid returned a Note without a valid ID.')
-            if found is not None and found['id'] != entry['id']:
-                raise DuplicateReviewTag('Multiple Notes share a review marker.')
-            found = {'id': entry['id'], 'subject': entry.get('subject') or '',
-                     'content': entry.get('content') or ''}
-        if len(rows) < page_size:
-            return found
-    # A completely full last page is ambiguous: a matching Note may be beyond
-    # the search budget, so it must not trigger a new create.
-    raise RuntimeError('ShotGrid Note lookup reached its safety page limit.')
-
-
-def create_review_note(sg, version, subject, content):
-    """Create one Note linked to the verified Version and its project."""
-    version_id = version['id']
-    data = {'subject': str(subject), 'content': str(content),
-            'note_links': [{'type': 'Version', 'id': version_id}]}
-    project = version.get('project')
-    if isinstance(project, dict) and project.get('type') == 'Project' and project.get('id'):
-        data['project'] = {'type': 'Project', 'id': project['id']}
-    created = sg.create('Note', data)
-    if not isinstance(created, dict) or not isinstance(created.get('id'), int) or created['id'] < 1:
-        raise RuntimeError('ShotGrid did not confirm the created Note ID.')
-    return created['id']
-
-
-def update_version_review_status(sg, version_id, status):
-    """Set only Version.sg_status_list; never update unrelated status fields."""
-    result = sg.update('Version', int(version_id), {'sg_status_list': str(status)})
-    if not isinstance(result, dict) or result.get('id') != version_id:
-        raise RuntimeError('ShotGrid did not confirm the Version status write.')
-    return result
 
 
 def _order(field, direction='asc'):

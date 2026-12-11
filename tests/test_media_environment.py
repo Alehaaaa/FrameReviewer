@@ -5,7 +5,6 @@ These smoke tests are Qt-free and use a tiny executable ffprobe substitute.
 They verify subprocess isolation, not codec correctness or Maya integration.
 """
 import importlib.util
-import json
 import os
 from pathlib import Path
 import shutil
@@ -15,7 +14,6 @@ import tempfile
 import types
 import unittest
 from unittest import mock
-import wave
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,9 +27,6 @@ if 'framereviewer' not in sys.modules:
 
 from framereviewer.media.ffmpeg import media_environment
 from framereviewer.exporting.spec import verify_output
-from framereviewer.exporting.external_audio_proof import (
-    freeze_external_record_audio_proof,
-)
 
 
 # An executable stand-in lets us assert the *actual* subprocess environment.
@@ -89,19 +84,8 @@ class MediaEnvironmentRegressionTests(unittest.TestCase):
             self.assertNotIn(name, env)
         self.assertEqual(env['UNRELATED_TEST_MARKER'], 'preserved')
 
-    def test_managed_video_verification_isolated_from_maya(self):
-        movie = self.path / 'sample.mp4'
-        movie.write_bytes(b'fake-mp4-for-environment-test')
-        spec = types.SimpleNamespace(
-            sequence=False, stage='working', path=str(movie), count=4,
-            fps='24', output_size=(32, 18), to_context=lambda: {})
-        result = verify_output(spec, ffprobe=str(self.ffprobe))
-        self.assertEqual(result['status'], 'verified')
-        self.assertEqual(result['frames_probed'], '4')
-
-    @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),
-                         'FFmpeg and FFprobe are required for the real-media smoke test')
-    def test_real_mp4_encode_and_probe(self):
+    @unittest.skipUnless(shutil.which('ffmpeg'), 'FFmpeg is required')
+    def test_verify_output_counts_frames_outside_maya_env(self):
         movie = self.path / 'real.mp4'
         command = [
             shutil.which('ffmpeg'), '-hide_banner', '-loglevel', 'error', '-y',
@@ -113,25 +97,9 @@ class MediaEnvironmentRegressionTests(unittest.TestCase):
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             timeout=30, env=media_environment())
         self.assertEqual(encode.returncode, 0, encode.stderr.decode('utf-8', 'replace'))
-        spec = types.SimpleNamespace(
-            sequence=False, stage='working', path=str(movie), count=4,
-            fps='24', output_size=(32, 18), to_context=lambda: {})
-        result = verify_output(spec, ffprobe=shutil.which('ffprobe'))
-        self.assertEqual(result['status'], 'verified')
-        self.assertEqual(result['frames_probed'], '4')
-
-    def test_external_wav_ffprobe_isolated_from_maya(self):
-        wav = self.path / 'source.wav'
-        with wave.open(str(wav), 'wb') as writer:
-            writer.setnchannels(2)
-            writer.setsampwidth(2)
-            writer.setframerate(48000)
-            writer.writeframes(bytes(16 * 4))
-        proof = freeze_external_record_audio_proof(
-            str(wav), ffprobe=str(self.ffprobe))
-        self.assertEqual(proof['sample_frames'], 16)
-        self.assertEqual(proof['sample_rate'], 48000)
-
+        spec = types.SimpleNamespace(sequence=False, path=str(movie), output_frames=4)
+        result = verify_output(spec, ffmpeg=shutil.which('ffmpeg'))
+        self.assertEqual(result['frames'], 4)
 
 if __name__ == '__main__':
     unittest.main()

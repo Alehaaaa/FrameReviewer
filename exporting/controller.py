@@ -21,7 +21,7 @@ from ..media.ffmpeg import _no_window_kwargs, media_environment
 from ..core import utils
 from ..viewer import tracking
 from .. import style
-from .spec import ExportSpec, verify_output, output_frame_count
+from .spec import ExportSpec, verify_output, output_frame_count, sequence_files
 from . import burnin
 
 JPEG_QUALITY = 98
@@ -475,6 +475,11 @@ class ExportJob(QtCore.QThread):
             folder = os.path.dirname(self._output_path())
             if folder:
                 os.makedirs(folder, exist_ok=True)
+            if c['sequence']:
+                # Old frames from an earlier, longer export would survive an
+                # overwrite and break the frame count.
+                for stale in sequence_files(c['path']):
+                    os.remove(stale)
             if self.frame_renderer is not None:
                 self._rendered()
             elif ((c.get('tracking_enabled') and c.get('centers')) or

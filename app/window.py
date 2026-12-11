@@ -11,14 +11,12 @@ from __future__ import absolute_import
 
 import bisect
 import copy
-import hashlib
 import html
 import json
 import os
 import tempfile
 import glob
 import sys
-import uuid
 
 from ..core.qtcompat import (QtCore, QtGui, QtWidgets, QAction, QActionGroup, QShortcut,
                        HAVE_MULTIMEDIA, HAVE_MAYA_DOCKING,
@@ -31,39 +29,29 @@ from ..media import ffmpeg as ffmpegtools
 from ..viewer import tracking
 from ..viewer.surface import PlaybackSurface
 from ..viewer.timeline import MarkedTimelineSlider
-from ..playback.player import Player
-from ..playback.audio_routing import AudioRoute
-from ..playback.cache_policy import CachePolicy
+from ..playback.player import Player, CacheSettings, display_files
+from ..playback.composite import CompositeCache
 from ..playback.waveform import WaveformJob
-from ..playback.record_waveform import RecordWaveformPreview
 from ..playback.thumbnails import ThumbnailStripJob
 from ..viewer.tracking import TrackingJob
 from ..exporting import ExportOptionsDialog, ExportJob
-from ..exporting.spec import ExportSpec
-from ..exporting.direct_delivery import DirectStage, validate_new_outputs
-from ..exporting.intent import build_export_intents
-from ..exporting.queue_store import ExportQueueStore
-from ..exporting.queue_runner import (ExportQueueRunner, QueueBusyError,
-                                      existing_export_job_factory)
+from ..exporting.spec import build_specs
 from ..integrations.shotgrid.widgets import ShotGridPanel
 from .settings import Settings
 from ..core.undo import UndoStack
 from . import scene_state
 from .scene_state import ScenePersistence
 from .session_controller import SessionController
-from ..media.resolver import SourceResolver
-from ..viewer.color import ColorCorrectionDialog, ColorPipelineState
+from ..media.resolver import SourceResolver, collapse_sequences, folder_media
+from ..viewer.surface import dropped_paths
 from ..media.playlist import PlaylistPanel
 from ..playback import composition as composition_mod
 from ..notes import serialization as note_serialization
-from ..notes.review_records import (ReviewDocument, ReviewSurfaceAdapter,
-                                    ReviewProjectionError, ReviewProjectionStale)
 from ..notes.tool_registry import TOOL_SPECS as NOTE_TOOL_SPECS, TOOL_BY_ID, tool_defaults
 from ..tools import WORKSPACE_TOOLS
 from ..widgets import CompactStack, OptionBoxAction, VolumeButton
 from ..widgets.sidebar import SidebarBuilder
 from ..widgets.sidebar_style import sidebar_stylesheet
-from ..widgets.review_panel import ReviewRecordsPanel
 
 THUMB_LANE_H = 36
 SPEEDS = (0.25, 0.5, 1.0, 1.5, 2.0)
@@ -81,6 +69,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.setWindowTitle('FrameReviewer')
         self.resize(1180, 700)
         self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
+        self.setAcceptDrops(True)
 
         self.ffmpeg = ffmpegtools.find_binary('ffmpeg')
         self.ffprobe = ffmpegtools.find_binary('ffprobe')
@@ -131,14 +120,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._direct_export_pending = []
         self._direct_export_done = []
         self._direct_export_failed = False
-        self._direct_export_active = None
+        self._direct_export_error = None
         self._direct_export_cancelled = False
-        self._export_queue_store = None
-        self._export_runner = None
-        # Export-only intent. These occurrence-specific audio choices are NOT
-        # edits to the review Session and are never automatically saved.
-        self._record_audio_override_key = None
-        self._record_audio_overrides = {}
 
         # status-bar task progress (export, tracking, thumbnails, waveform, ...)
         self._tasks = {}
@@ -149,8 +132,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # undo/redo of drawings, erasings and range edits
         self._undo = UndoStack()
         self._drawing_snapshot = {}
-        self._review_adapter = None
-        self._review_documents = {}
         self._range_snapshot = (0, 0)
         self._suspend_undo = False
         self._history_frame = 0
@@ -172,27 +153,15 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.playlist_panel = None          # embedded sidebar playlist
         self._composition = None            # active multi-clip composition, if any
         self._applying_composition = False  # guards load<->playlist recursion
-        # A transport seek is not evidence that new comparison pixels were
-        # presented. Inspection reads cached original native values only after
-        # a matching framePresented receipt from the SAME CompositeSource and
-        # QPixmap. This is read-only: never an autosave or second decoder.
-        self._comparison_presented_receipt = None
         self._build_ui()
         # Scope the inspector theme; Maya's menus, viewer, transport and color
         # management retain their own palette and rendering behavior.
         self.setStyleSheet(sidebar_stylesheet())
 
-        self.cache_policy = CachePolicy.from_settings(self.settings)
+        self.cache_policy = CacheSettings.from_settings(self.settings)
         self.player = Player(
             self.ffmpeg, self.surface, self, self.cache_policy)
-        self._init_persistent_exports()
         self.waveform_job = WaveformJob(self.ffmpeg, self)
-        self.record_waveform = RecordWaveformPreview(self)
-        self._record_waveform_bins = {}
-        self._record_waveform_edit_key = None
-        self._record_audition_spec = None
-        self._record_overlay_key = None
-        self._record_overlay_choice = None
         self.thumb_job = ThumbnailStripJob(self.ffmpeg, self)
         self._sync_offset = None
         self._sync_updating = False
@@ -221,8 +190,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._scene_state_timer.setSingleShot(True)
         self._scene_state_timer.setInterval(120000)
         self._scene_state_timer.timeout.connect(self._write_scene_state)
-        self.color_dialog = None            # lazily created color-correction tool
-        self.scopes_dialog = None           # lazily created, generation-safe scopes
 
         # Project the session onto the playlist immediately. SessionController
         # predates all UI construction and survives decoder/representation swaps.
@@ -293,6 +260,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             act.setChecked(settings.get_bool(key, True))
         settings.set('ui/organized_layout_v2', True)
         self.act_crop.setChecked(settings.get_bool('view/crop_overlay', True))
+        self.reference_point_cb.setChecked(
+            tracking.HAVE_CV2 and settings.get_bool('tracking/reference_point', False))
         composition_mode = settings.get_str(
             'view/composition',
             'safe' if settings.get_bool('view/safe_areas', False) else 'off')
@@ -454,46 +423,13 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.status_lbl.setOpenExternalLinks(True)
         self.status_lbl.setTextFormat(QtCore.Qt.RichText)
         self.progress.setFixedHeight(self.status_lbl.sizeHint().height())
-        self.pixel_lbl = QtWidgets.QLabel('')
-        self.pixel_lbl.setObjectName('frameReviewerPixelInspector')
-        self.pixel_lbl.setToolTip('Mouse hover: displayed RGBA or native HDR source values. Pin A/B in View → Image Inspection.')
-        self.pixel_lbl.setTextInteractionFlags(QtCore.Qt.TextSelectableByMouse)
-        self.pixel_lbl.setMinimumWidth(245)
-        self.pixel_lbl.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
         self.status_bar = QtWidgets.QWidget()
         status_row = QtWidgets.QHBoxLayout(self.status_bar)
         status_row.setContentsMargins(4, 1, 4, 1)
         status_row.setSpacing(8)
         status_row.addWidget(self.progress, 0, QtCore.Qt.AlignVCenter)
         status_row.addWidget(self.status_lbl, 1, QtCore.Qt.AlignVCenter)
-        status_row.addWidget(self.pixel_lbl, 0, QtCore.Qt.AlignVCenter)
         root.addWidget(self.status_bar)
-
-        # Read-only nearest-neighbor inspection overlay is parented to the
-        # actual image viewport, not the scene. It never changes annotation
-        # hit-testing, crop coordinates, Source pixels or the review Session.
-        self.pixel_magnifier_panel = QtWidgets.QFrame(self.surface.viewport())
-        self.pixel_magnifier_panel.setObjectName('frameReviewerPixelMagnifier')
-        self.pixel_magnifier_panel.setAttribute(
-            QtCore.Qt.WA_TransparentForMouseEvents, True)
-        self.pixel_magnifier_panel.setStyleSheet(
-            '#frameReviewerPixelMagnifier {{ background:{}; border:1px solid {}; }}'
-            .format(style.PANEL, style.BORDER))
-        magnifier_layout = QtWidgets.QVBoxLayout(self.pixel_magnifier_panel)
-        magnifier_layout.setContentsMargins(6, 6, 6, 6)
-        magnifier_layout.setSpacing(3)
-        self.pixel_magnifier_image = QtWidgets.QLabel(self.pixel_magnifier_panel)
-        self.pixel_magnifier_image.setObjectName('frameReviewerMagnifierImage')
-        self.pixel_magnifier_image.setAlignment(QtCore.Qt.AlignCenter)
-        self.pixel_magnifier_image.setFixedSize(132, 132)
-        magnifier_layout.addWidget(self.pixel_magnifier_image)
-        self.pixel_magnifier_details = QtWidgets.QLabel(self.pixel_magnifier_panel)
-        self.pixel_magnifier_details.setObjectName('frameReviewerMagnifierDetails')
-        self.pixel_magnifier_details.setAlignment(QtCore.Qt.AlignCenter)
-        self.pixel_magnifier_details.setWordWrap(True)
-        magnifier_layout.addWidget(self.pixel_magnifier_details)
-        self.pixel_magnifier_panel.setFixedWidth(148)
-        self.pixel_magnifier_panel.hide()
 
     def _build_workspace(self):
         workspace = QtWidgets.QWidget()
@@ -651,9 +587,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                shortcut='Ctrl+Shift+S')
         action(file_menu, 'Recover Session…', self._choose_recovery)
         file_menu.addSeparator()
-        interchange_menu = file_menu.addMenu('Timeline Interchange')
-        action(interchange_menu, 'Import EDL / OTIO…', self._import_timeline)
-        action(interchange_menu, 'Export EDL / OTIO…', self._export_timeline)
         notes_menu = file_menu.addMenu('Notes Files')
         action(notes_menu, 'Import Notes…', self._import_notes)
         action(notes_menu, 'Export Notes…', self._export_notes)
@@ -734,15 +667,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             checkable=True, checked=False)
         self._playback_policy_group.addAction(self.act_realtime)
         self._playback_policy_group.addAction(self.act_play_all)
-        audio_menu = play_menu.addMenu('Audio')
-        action(audio_menu, 'Select Embedded Audio Track…',
-               self._select_embedded_audio_stream)
-        action(audio_menu, 'Attach External Audio…', self._attach_external_audio)
-        action(audio_menu, 'Remove External Audio', self._remove_external_audio)
-        action(audio_menu, 'Audio Delay…', self._set_audio_delay)
-        audio_menu.addSeparator()
-        action(audio_menu, 'Routing & Sync Diagnostics…',
-               self._show_audio_routing_diagnostics)
         cache_menu = play_menu.addMenu('Cache')
         self._cache_mode_group = QActionGroup(self)
         self._cache_mode_group.setExclusive(True)
@@ -818,28 +742,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                lambda: self._rotate_view(-90))
         action(view_menu, 'Reset View Rotation',
                lambda: self._set_view_rotation(0))
-        analysis_menu = view_menu.addMenu('Image Inspection')
-        action(analysis_menu, 'Select EXR Part / Layer…',
-               self._choose_exr_view)
-        self.act_pixel_inspection = action(
-            analysis_menu, 'Display Pixel Inspector', self.surface.set_pixel_inspection,
-            checkable=True, checked=True)
-        self.act_pixel_magnifier = action(
-            analysis_menu, 'Native-aware Pixel Magnifier',
-            self._set_pixel_magnifier_visible, checkable=True, checked=False)
-        self.act_pixel_magnifier.setToolTip(
-            'Magnify the actual displayed image with a nearest-neighbor '
-            'pixel grid, not annotation overlays or an HDR monitor. Original '
-            'source HALF/FLOAT/UINT values are shown separately only when '
-            'verified; no invented source pixels for missing frames or EXR padding.')
-        action(analysis_menu, 'Pin Pixel Sample A',
-               lambda: self.surface.set_pixel_probe('A'), shortcut='Ctrl+Alt+1')
-        action(analysis_menu, 'Pin Pixel Sample B',
-               lambda: self.surface.set_pixel_probe('B'), shortcut='Ctrl+Alt+2')
-        action(analysis_menu, 'Clear Pinned Samples', self.surface.clear_pixel_probes)
-        action(analysis_menu, 'Image Scopes…', self._show_scopes)
-        action(analysis_menu, 'Color Pipeline…', self._show_color_pipeline)
-
         tools_menu = bar.addMenu('Tools')
         for key, name, tooltip in self._tool_specs:
             shortcut = {'media': 'V', 'playlist': 'P', 'crop': 'C', 'draw': 'D',
@@ -877,11 +779,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # Keep all menus alive for the entire window, especially nested menus.
         self._menu_bar = bar
         self._menus_keepalive = (
-            file_menu, self.recent_menu, interchange_menu, notes_menu,
+            file_menu, self.recent_menu, notes_menu,
             edit_menu, play_menu, speed_menu,
-            range_menu, markers_menu, policy_menu, audio_menu, cache_menu,
+            range_menu, markers_menu, policy_menu, cache_menu,
             missing_menu,
-            view_menu, panels_menu, overlays_menu, analysis_menu, tools_menu,
+            view_menu, panels_menu, overlays_menu, tools_menu,
             annotation_tools, reference_menu, maya_menu, help_menu)
         return bar
 
@@ -1259,6 +1161,12 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'No pixels are baked or exported; unsupported tracks refuse. '
             'Disable before media delivery.')
         tracker.addWidget(self.stabilize_view_cb)
+        self.reference_point_cb = QtWidgets.QCheckBox('Use reference point')
+        self.reference_point_cb.setToolTip(
+            'Show a reference point inside the crop. Drag it onto the detail '
+            'to follow; tracking locks onto the area around it and the crop '
+            'moves with it.')
+        tracker.addWidget(self.reference_point_cb)
         self.tracking_lbl = QtWidgets.QLabel('No tracking')
         tracker.addWidget(self.tracking_lbl)
         self.tracking_unavailable_hint = hint(
@@ -1270,6 +1178,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.track_btn.setEnabled(False)
             self.clear_track_btn.setEnabled(False)
             self.tracking_mode.setEnabled(False)
+            self.reference_point_cb.setEnabled(False)
             self.tracking_lbl.setText('Tracking unavailable')
         self.tracking_mode.setToolTip(
             self.tracking_mode.toolTip() +
@@ -1289,11 +1198,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.composition_combo.setToolTip('Framing guides drawn over the image')
         composition_row.addWidget(self.composition_combo, 1)
         overlays.addLayout(composition_row)
-        self.color_btn = QtWidgets.QPushButton('Color Correction…')
-        self.color_btn.setToolTip(
-            'Non-destructive display grade (exposure, contrast, saturation, '
-            'temperature); never alters exported media or notes')
-        overlays.addWidget(self.color_btn)
         self.review_thumbs_check = QtWidgets.QCheckBox('Thumbnail timeline')
         self.review_wave_check = QtWidgets.QCheckBox('Audio waveform')
         overlays.addWidget(self.review_thumbs_check)
@@ -1311,26 +1215,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.review_flip_v = QtWidgets.QCheckBox('Flip vertically')
         view_box.addWidget(self.review_flip_h)
         view_box.addWidget(self.review_flip_v)
-        display = section(review_page, 'Image Processing')
-        display.addWidget(self.color_btn)
-        self.color_pipeline_btn = QtWidgets.QPushButton('Color Pipeline…')
-        self.color_pipeline_btn.setToolTip(
-            'Set the source/working/display color interpretation for precision EXR '
-            'review. Optional OCIO config needs PyOpenColorIO.')
-        self.color_pipeline_btn.clicked.connect(self._show_color_pipeline)
-        display.addWidget(self.color_pipeline_btn)
-        self.scopes_btn = QtWidgets.QPushButton('Image Scopes…')
-        self.scopes_btn.setToolTip('Inspect RGB/Y histograms, waveform and vectorscope')
-        self.scopes_btn.clicked.connect(self._show_scopes)
-        display.addWidget(self.scopes_btn)
         review_page.insertWidget(0, view_box.card)
-        review_page.insertWidget(1, display.card)
-        records = section(review_page, 'Review Records', collapsible=True,
-                          collapsed=True)
-        self.review_records_disclosure = records.heading
-        self.review_records_panel = ReviewRecordsPanel()
-        records.addWidget(self.review_records_panel)
-        review_page.insertWidget(2, records.card)
         review_page.addStretch(1)
 
         export_page = page('export')
@@ -1351,129 +1236,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.fps_combo.addItem('24 fps', '24')
         self.fps_combo.addItem('Source frame rate', 'source')
         output.addWidget(self.fps_combo)
-        color_stage_lbl = QtWidgets.QLabel('Color output stage')
-        output.addWidget(color_stage_lbl)
-        self.export_color_stage = QtWidgets.QComboBox()
-        self.export_color_stage.addItem('Source (original)', 'source')
-        self.export_color_stage.addItem('Working (scene-linear EXR)', 'working')
-        self.export_color_stage.addItem('Display (view-transformed)', 'display')
-        self.export_color_stage.setToolTip(
-            'Working/Display require a supported precision source and color '
-            'renderer; unsupported jobs are rejected rather than mislabeled.')
-        output.addWidget(self.export_color_stage)
-        self.export_preserve_audio_cb = QtWidgets.QCheckBox(
-            'Preserve selected embedded audio (Display MP4)')
-        self.export_preserve_audio_cb.setToolTip(
-            'Opt-in: only one CFR movie, Display MP4, unchanged frame rate, '
-            'zero PTS/offset and selected embedded soundtrack. The final '
-            'AAC audio is re-encoded, sample-aligned to the frozen frame '
-            'range, and verified. Source routes, external audio and complex '
-            'mixing remain unsupported. Audio is dropped by default.')
-        self.export_preserve_audio_cb.setEnabled(False)
-        output.addWidget(self.export_preserve_audio_cb)
-        self.export_record_audio_cb = QtWidgets.QCheckBox(
-            'Include verified record PCM soundtrack (WAV in sequence folder)')
-        self.export_record_audio_cb.setToolTip(
-            'Opt-in for supported hard-cut SEQUENCE/EDL/OTIO record outputs only. '
-            'Each edit occurrence must have independently frozen, verified '
-            '48 kHz stereo PCM audio (embedded or separately proven external '
-            'zero-origin WAV), or explicit image-edit silence. The WAV travels '
-            'inside the same durable output folder. No unverified delays, '
-            'dissolves, retimes or crossfades.')
-        self.export_record_audio_cb.setEnabled(False)
-        output.addWidget(self.export_record_audio_cb)
-        self.export_record_av_cb = QtWidgets.QCheckBox(
-            'Also deliver verified SDR RGB/PCM record MOV (inside PNG/WAV folder)')
-        self.export_record_av_cb.setToolTip(
-            'Opt-in bounded v4 Display-only derivative: a lossless H.264 RGB '
-            '8-bit SDR MOV with original 48 kHz stereo PCM inside the SAME '
-            'atomically published sequence/WAV folder. Native Display PNG16 '
-            'frames remain reference assets; transparent pixels are explicitly '
-            'composited onto black. MOV pixels and audio must independently '
-            'decode to the reference; not an HDR or alpha-preserving movie. '
-            'No standalone mux, AAC, retime, unverified effects or audio delay.')
-        self.export_record_av_cb.setEnabled(False)
-        output.addWidget(self.export_record_av_cb)
-        self.export_record_rgba16_cb = QtWidgets.QCheckBox(
-            'Also deliver exact RGBA16/PCM lossless record NUT (Display SDR)')
-        self.export_record_rgba16_cb.setToolTip(
-            'Opt-in v4 Display-only FFV1 NUT derivative inside the SAME durable '
-            'PNG16/WAV folder. Independently decodes and verifies EVERY 16-bit '
-            'straight RGBA component, selected 48 kHz stereo PCM sample and '
-            'exact 24000/1001 frame timestamps (1/48000 stream clock). '
-            'Preserves Display SDR alpha and precision, NOT original scene-linear '
-            'HDR EXR; NUT has limited third-party player interoperability.')
-        self.export_record_rgba16_cb.setEnabled(False)
-        output.addWidget(self.export_record_rgba16_cb)
-        self.record_audio_routes_btn = QtWidgets.QPushButton('Audio per edit…')
-        self.record_audio_routes_btn.setToolTip(
-            'Optional export-only audio selection for each record occurrence; '
-            'repeated Sources can select different embedded tracks or external '
-            'WAVs. Does not edit Session or source playback audio.')
-        self.record_audio_routes_btn.setEnabled(False)
-        self.record_audio_routes_btn.clicked.connect(self._choose_record_audio_routes)
-        output.addWidget(self.record_audio_routes_btn)
-        self.record_audio_overlay_btn = QtWidgets.QPushButton(
-            'Audio-only record layer…')
-        self.record_audio_overlay_btn.setToolTip(
-            'Optional ONE independently verified external zero-origin PCM WAV '
-            'audio-only bed overlapping the selected per-edit sound, with '
-            'absolute rational record-frame placement, independent source trim '
-            'and exactly declared gain 0, 1/2 or 1. The same verified mixed '
-            'PCM drives waveform, Qt audition and durable WAV/MOV exports. '
-            'This is not crossfade, transition or arbitrary multitrack support.')
-        self.record_audio_overlay_btn.setEnabled(False)
-        self.record_audio_overlay_btn.clicked.connect(
-            self._choose_record_audio_overlay)
-        output.addWidget(self.record_audio_overlay_btn)
-        self.record_audio_layers_btn = QtWidgets.QPushButton(
-            'Manage ordered audio-only layers…')
-        self.record_audio_layers_btn.setToolTip(
-            'Explicitly author up to THREE separately placed canonical 48 kHz '
-            'stereo PCM WAV events over independently selected cut sound. '
-            'The displayed row order is the exact signed PCM16 saturated '
-            'mix order, including clipping; each event has its own source in, '
-            'record start, duration, immutable source proof and constant exact '
-            'mute/half/unity gain. Not arbitrary DSP or physical sync.')
-        self.record_audio_layers_btn.setEnabled(False)
-        self.record_audio_layers_btn.clicked.connect(
-            self._choose_record_audio_layers)
-        output.addWidget(self.record_audio_layers_btn)
-        self.record_audio_preview_btn = QtWidgets.QPushButton(
-            'Verify record waveform…')
-        self.record_audio_preview_btn.setToolTip(
-            'Independently decode the selected record sources and plot exact '
-            'per-frame PCM peaks and silence on the current timeline. This '
-            'does NOT certify speaker output or synchronize physical devices.')
-        self.record_audio_preview_btn.setEnabled(False)
-        self.record_audio_preview_btn.clicked.connect(self._preview_record_waveform)
-        output.addWidget(self.record_audio_preview_btn)
-        self.record_audio_audition_btn = QtWidgets.QPushButton(
-            'Audition verified record audio…')
-        self.record_audio_audition_btn.setToolTip(
-            'Opt-in bounded Qt PCM speaker audition for the selected verified '
-            'record soundtrack, with the primary video playhead in control. '
-            'A real audio output device is required; latency/drift and '
-            'sample-accurate hardware synchronization are NOT certified.')
-        self.record_audio_audition_btn.setEnabled(False)
-        self.record_audio_audition_btn.clicked.connect(self._audition_record_sound)
-        output.addWidget(self.record_audio_audition_btn)
-        self.export_record_audio_cb.toggled.connect(
-            lambda *_: self._sync_export_audio_controls())
-        self.export_color_stage.currentIndexChanged.connect(
-            lambda *_: self._sync_export_audio_controls())
-        # Color stage, audio and record delivery are hidden for now; exports
-        # stay on the Source stage, which keeps every audio/record option off.
-        for control in (color_stage_lbl, self.export_color_stage,
-                        self.export_preserve_audio_cb,
-                        self.export_record_audio_cb, self.export_record_av_cb,
-                        self.export_record_rgba16_cb,
-                        self.record_audio_routes_btn,
-                        self.record_audio_overlay_btn,
-                        self.record_audio_layers_btn,
-                        self.record_audio_preview_btn,
-                        self.record_audio_audition_btn):
-            control.setVisible(False)
         range_box = section(export_page, 'Export Range')
         self.export_range_lbl = QtWidgets.QLabel('No media loaded')
         range_box.addWidget(self.export_range_lbl)
@@ -1490,38 +1252,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         export_page.insertWidget(0, self.export_btn)
         export_page.insertWidget(1, self.export_cancel_btn)
         export_page.insertWidget(2, range_box.card)
-        jobs = section(export_page, 'Managed Queue')
-        self.export_queue_summary = QtWidgets.QLabel('No exports yet')
-        self.export_queue_summary.setProperty('dim', True)
-        jobs.addWidget(self.export_queue_summary)
-        self.export_queue_list = QtWidgets.QListWidget()
-        self.export_queue_list.setObjectName('frameReviewerExportQueue')
-        self.export_queue_list.setMinimumHeight(105)
-        self.export_queue_list.setMaximumHeight(200)
-        self.export_queue_list.currentItemChanged.connect(
-            lambda *_: self._update_export_queue_actions())
-        jobs.addWidget(self.export_queue_list)
-
-        self.export_queue_start_btn = QtWidgets.QPushButton('Start')
-        self.export_queue_start_btn.setProperty('role', 'primary')
-        self.export_queue_start_btn.setMinimumHeight(30)
-        self.export_queue_start_btn.clicked.connect(self._start_export_queue)
-        jobs.addWidget(self.export_queue_start_btn)
-
-        export_queue_controls = QtWidgets.QHBoxLayout()
-        self.export_queue_cancel_btn = QtWidgets.QPushButton('Cancel')
-        self.export_queue_cancel_btn.clicked.connect(self._cancel_queued_export)
-        self.export_queue_open_btn = QtWidgets.QPushButton('Reveal')
-        self.export_queue_open_btn.clicked.connect(self._reveal_queued_export)
-        self.export_queue_remove_btn = QtWidgets.QPushButton('Remove')
-        self.export_queue_remove_btn.setProperty('role', 'danger')
-        self.export_queue_remove_btn.setToolTip(
-            'Remove the selected queue entry, never the exported files')
-        self.export_queue_remove_btn.clicked.connect(self._remove_queued_export)
-        for control in (self.export_queue_cancel_btn,
-                        self.export_queue_open_btn, self.export_queue_remove_btn):
-            export_queue_controls.addWidget(control)
-        jobs.addLayout(export_queue_controls)
         export_page.addStretch(1)
 
         # ShotGrid lives in its own scrollable panel widget rather than the
@@ -1532,9 +1262,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.shotgrid_panel = ShotGridPanel(
             load_path=self._load_path, settings=self.settings, parent=self,
             queue_playlist=self._queue_playlist_paths,
-            link_version=self._link_shotgrid_version,
-            review_context=self._shotgrid_review_context,
-            on_published=self._on_shotgrid_published)
+            link_version=self._link_shotgrid_version)
         sg_scroll.setWidget(self.shotgrid_panel)
         self.tool_stack.addWidget(sg_scroll)
         self._tool_pages['shotgrid'] = sg_scroll
@@ -1773,11 +1501,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     # -------------------------------------------------------------- wiring
     def _connect(self):
         self.player.frameChanged.connect(self._on_frame_changed)
-        # A transport-frame event may precede asynchronous decode/presentation.
-        # Scopes must inspect the pixels actually put on screen, not the last
-        # QPixmap that happened to be resident when the playhead moved.
-        self.player.framePresented.connect(self._update_scopes)
-        self.player.framePresented.connect(self._on_comparison_frame_presented)
         self.player.cacheChanged.connect(self.timeline.set_cache_ranges)
         self.player.bufferProgressChanged.connect(self.timeline.set_buffer_progress)
         self.player.playingChanged.connect(self._on_playing_changed)
@@ -1789,33 +1512,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # A real artist drag/drop is a user open. Programmatic media loads
         # (scene restoration, composition placeholders and automated tests)
         # are NOT evidence that a file belongs in Open Recent.
-        self.surface.mediaDropped.connect(
-            lambda path: self._load_path(path, remember_recent=True))
+        self.surface.mediaDropped.connect(self._open_dropped)
         self.surface.importRequested.connect(self._choose_media)
         self.surface.edited.connect(self._on_surface_edited)
-        self.surface.selectionChanged.connect(self._on_shape_selection_changed)
-        if hasattr(self.surface, 'displayColorStatusChanged'):
-            self.surface.displayColorStatusChanged.connect(
-                lambda description: self.color_pipeline_btn.setToolTip(
-                    'Precision viewer: {}. Color settings belong to this source; '
-                    'the monitor output is still SDR.'.format(description)))
-        self.review_records_panel.noteSelected.connect(self._on_review_note_selected)
-        self.review_records_panel.saveRequested.connect(self._on_review_note_saved)
-        self.review_records_panel.replyRequested.connect(self._on_review_reply_requested)
-        if hasattr(self.review_records_panel, 'replyEditRequested'):
-            self.review_records_panel.replyEditRequested.connect(
-                self._on_review_reply_edit_requested)
-        if hasattr(self.review_records_panel, 'replyDeleteRequested'):
-            self.review_records_panel.replyDeleteRequested.connect(
-                self._on_review_reply_delete_requested)
-        if hasattr(self.review_records_panel, 'attachmentAddRequested'):
-            self.review_records_panel.attachmentAddRequested.connect(
-                self._on_review_attachment_add_requested)
-        if hasattr(self.review_records_panel, 'attachmentRemoveRequested'):
-            self.review_records_panel.attachmentRemoveRequested.connect(
-                self._on_review_attachment_remove_requested)
-        self.review_records_panel.createRequested.connect(self._on_new_review_note)
-        self.review_records_panel.layerUpdated.connect(self._on_review_layer_updated)
         self.timeline.scrubbed.connect(self._scrub)
         custom_menu = getattr(QtCore.Qt, 'CustomContextMenu', None)
         if custom_menu is None:
@@ -1854,6 +1553,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.clear_track_btn.clicked.connect(lambda: self._clear_tracking())
             self.correct_track_btn.clicked.connect(self._correct_current_track_frame)
             self.stabilize_view_cb.toggled.connect(self._set_stabilization_preview)
+            self.reference_point_cb.toggled.connect(self._set_reference_point_enabled)
+            self.surface.anchorChanged.connect(self._on_anchor_moved)
 
         self.media_import_btn.clicked.connect(self._choose_media)
         self.media_prev_marker_btn.clicked.connect(self._previous_frame_marker)
@@ -1899,9 +1600,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.import_notes_btn.clicked.connect(self._import_notes)
         self.export_notes_btn.clicked.connect(self._export_notes)
         self.surface.drawingChanged.connect(self._on_drawing_changed)
-        self.surface.pixelHovered.connect(self._on_pixel_hovered)
-        self.surface.pixelProbesChanged.connect(self._on_pixel_probes_changed)
-        self.surface.pixelMagnifierChanged.connect(self._on_pixel_magnifier_changed)
         self.surface.activeAnnotationChanged.connect(self._on_active_annotation_changed)
         self.surface.annotationFramesChanged.connect(
             self.timeline.set_annotation_frames)
@@ -1912,7 +1610,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.composition_combo.currentIndexChanged.connect(
             lambda *_: self.settings.set(
                 'view/composition', self.composition_combo.currentData()))
-        self.color_btn.clicked.connect(self._show_color_tool)
         self.review_thumbs_check.toggled.connect(self.act_thumbs.setChecked)
         self.act_thumbs.toggled.connect(self.review_thumbs_check.setChecked)
         self.review_wave_check.toggled.connect(self.act_wave.setChecked)
@@ -1930,14 +1627,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
         self.waveform_job.ready.connect(self.timeline.set_waveform)
         self.waveform_job.ready.connect(lambda *_: self._task_end('waveform'))
-        self.record_waveform.ready.connect(self._on_record_waveform_ready)
-        self.record_waveform.failed.connect(self._on_record_waveform_failed)
-        if hasattr(self.player, 'recordAudioStateChanged'):
-            self.player.recordAudioStateChanged.connect(
-                self._on_record_audio_transport_state)
-        if hasattr(self.player, 'recordAudioError'):
-            self.player.recordAudioError.connect(
-                self._on_record_audio_transport_error)
         self.thumb_job.started.connect(
             lambda total: self.timeline.begin_thumbnails(total, THUMB_LANE_H))
         self.thumb_job.started.connect(self._on_thumbs_started)
@@ -2329,140 +2018,54 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 os.path.realpath(os.path.abspath(info.path))):
             self._remember_recent(info.path)
 
-    def _probe_source_media(self, path, sequence_pattern=None,
-                            ask_exr_selection=False):
-        """Reopen a saved native EXR part/layer, or explicitly ask on import.
+    # -- drag and drop -------------------------------------------------
+    # The whole window takes drops (viewer, panels, timeline), not only the
+    # image area. Child widgets that take text drops keep their own.
+    def dragEnterEvent(self, event):
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
 
-        A layer is a representation of the SAME logical Source: stable review
-        and ShotGrid IDs survive changing channels. FFmpeg cannot safely
-        choose an ambiguous EXR layer; no first-layer guess is permitted.
+    def dragMoveEvent(self, event):
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
+
+    def dropEvent(self, event):
+        paths = dropped_paths(event)
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        # Let the drag finish in the source app before a slow probe/load.
+        QtCore.QTimer.singleShot(0, lambda: self._open_dropped(paths))
+
+    def _open_dropped(self, paths):
+        """One item opens directly; several go to the playlist.
+
+        Frames of one image sequence count as one item; folders contribute
+        their movies and sequences.
         """
-        from ..media import exr
-        source = self.session_controller.source_for_path(path)
-        selection = (source.metadata if source is not None else {}) or {}
-        explicit = bool(selection.get('exr_selection_explicit'))
-        kwargs = ({'exr_layer': selection.get('exr_layer'),
-                   'exr_part': selection.get('exr_part')}
-                  if exr.is_exr(path) and explicit else {})
-        try:
-            info = ffmpegtools.probe(
-                self.ffprobe, QtGui.QImageReader, path,
-                sequence_pattern=sequence_pattern, **kwargs)
-            if explicit:
-                info.metadata['exr_selection_explicit'] = True
-            return self._exr_display_canvas_info(info)
-        except RuntimeError:
-            if not ask_exr_selection or not exr.is_exr(path):
-                raise
-            views = exr.available_views(path)
-            if len(views) < 2:
-                raise
-        return self._ask_exr_view(path, views, sequence_pattern)
-
-    @staticmethod
-    def _exr_display_canvas_info(info):
-        """Treat verified EXR displayWindow as the native review canvas.
-
-        Decode channels still belong to the absolute dataWindow. A single
-        immutable source FramePayload translates them into a display-local
-        raster; crop, drawing and pixel selection operate in those same
-        coordinates. The EXR absolute origin is retained for inspection.
-        """
-        from ..media import exr
-        from ..media.window_geometry import DisplayCanvasPlacement
-        metadata = dict(getattr(info, 'metadata', {}) or {})
-        if metadata.get('exr_display_canvas_rectified'):
-            if tuple(metadata.get('display_window', ())[2:]) != (
-                    info.width, info.height):
-                raise ValueError('Restored EXR canvas dimensions are inconsistent.')
-            return info
-        if (not getattr(info, 'is_sequence', False) or
-                not exr.is_exr(info.path) or
-                not metadata.get('exr_header_verified') or
-                not metadata.get('data_window') or
-                not metadata.get('display_window')):
-            return info
-        data = tuple(metadata['data_window'])
-        display = tuple(metadata['display_window'])
-        if data == display == (0, 0, info.width, info.height):
-            return info
-        placement = DisplayCanvasPlacement(data, display)
-        if (info.width, info.height) != data[2:]:
-            raise ValueError('EXR probe disagrees with verified native dataWindow.')
-        # The full-resolution canvas must be within the same 256 MiB
-        # allocation bound used by the actual decoder/rectifier. Be
-        # conservative for four floating channels before media is loaded.
-        if placement.size[0] * placement.size[1] * 16 > 256 * 1024 * 1024:
-            raise ValueError('EXR displayWindow exceeds precision canvas budget.')
-        metadata.update(
-            exr_display_canvas_rectified=True,
-            exr_canvas_origin=list(display[:2]),
-            exr_data_raster_size=[info.width, info.height])
-        return ffmpegtools.MediaInfo(
-            info.path, placement.size[0], placement.size[1], info.fps,
-            info.frame_count, sequence_files=info.sequence_files,
-            audio=info.audio, frame_numbers=info.frame_numbers,
-            fps_rational=info.fps_rational, metadata=metadata,
-            missing_policy=info.missing_policy,
-            sequence_source_frames=info.sequence_source_frames,
-            declared_frames=info.declared_frames)
-
-    def _ask_exr_view(self, path, views, sequence_pattern=None):
-        names = ['Part {} · {} · {}×{} · PAR {:g}'.format(
-            view['part'], view['layer'] or '<root RGB>', view['width'],
-            view['height'], view['pixel_aspect_ratio']) for view in views]
-        selected, accepted = QtWidgets.QInputDialog.getItem(
-            self, 'Choose EXR Part / Layer',
-            'Multiple valid RGB layers exist. Explicitly select the image '
-            'to review (native OpenEXR decoder required):', names, 0, False)
-        if not accepted:
-            raise ValueError('EXR part/layer selection was cancelled.')
-        chosen = views[names.index(selected)]
-        info = ffmpegtools.probe(
-            self.ffprobe, QtGui.QImageReader, path,
-            sequence_pattern=sequence_pattern,
-            exr_layer=chosen['layer'], exr_part=chosen['part'])
-        info.metadata['exr_selection_explicit'] = True
-        return self._exr_display_canvas_info(info)
-
-    def _choose_exr_view(self):
-        """Change EXR color channels without inventing a second Source ID."""
-        if self.info is None or not self.info.is_sequence or self._composition is not None:
-            self.status_lbl.setText('Open one EXR sequence to select its part/layer.')
+        if self._closed:
             return
-        from ..media import exr
-        if not exr.is_exr(self.info.path):
-            self.status_lbl.setText('Part/layer selection applies to EXR sources only.')
+        media = []
+        for path in paths:
+            if os.path.isdir(path):
+                media.extend(folder_media(path))
+            elif utils.is_media(path):
+                media.append(path)
+        media = collapse_sequences(media)
+        others = [path for path in paths
+                  if not os.path.isdir(path) and not utils.is_media(path)]
+        if others and not media:
+            self._load_path(others[0], remember_recent=True)
             return
-        views = exr.available_views(self.info.path)
-        if not views:
-            QtWidgets.QMessageBox.warning(
-                self, 'EXR layer selection unavailable',
-                'No selectable native RGB(A) parts/layers were verified. '
-                'Install compatible OpenEXR Python bindings in Maya; FFmpeg '
-                'cannot explicitly select a non-default EXR part/layer.')
+        if not media:
+            self.status_lbl.setText('No supported media in the dropped items.')
             return
-        try:
-            info = self._ask_exr_view(self.info.path, views)
-        except (RuntimeError, ValueError) as exc:
-            self.status_lbl.setText('EXR selection unchanged: {}'.format(exc))
-            return
-        previous = (self.session_controller.current.metadata
-                    if self.session_controller.current is not None else {})
-        if (previous.get('exr_selection_explicit') and
-                previous.get('exr_layer') == info.metadata.get('exr_layer') and
-                previous.get('exr_part') == info.metadata.get('exr_part')):
-            return  # identical selection: do not schedule recovery
-        # Changing the selected EXR channels is a real review-source edit.
-        # reconcile_info refreshes technical probe metadata but does not mark
-        # source metadata dirty (deliberately, for unchanged navigation). Mark
-        # this explicit artist selection so a portable .frsession and its
-        # bounded recovery checkpoint actually retain it after Maya reload.
-        self.session_controller.update_source_metadata({
-            'exr_selection_explicit': True,
-            'exr_layer': info.metadata.get('exr_layer'),
-            'exr_part': info.metadata.get('exr_part')})
-        self._load(info)
+        if len(media) > 1:
+            self._queue_playlist_paths(media)
+        self._load_path(media[0], remember_recent=True)
+
+    def _probe_source_media(self, path, sequence_pattern=None, **_ignored):
+        return ffmpegtools.probe(self.ffprobe, QtGui.QImageReader, path,
+                                 sequence_pattern=sequence_pattern)
 
     def _recovery_path(self):
         """Use a discoverable recovery file without overwriting an explicit save."""
@@ -2471,298 +2074,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return controller.path + '.autosave.frsession'
         folder = os.path.join(os.path.expanduser('~'), '.framereviewer', 'recovery')
         return os.path.join(folder, controller.session.id + '.frsession')
-
-    def _review_document_for_source(self, source, mapping):
-        """One canonical typed document per currently loaded logical source.
-
-        Existing serialized review records are authoritative. Old sessions
-        holding only display drawings migrate once without changing source
-        frame numbers or replacing existing shape identities.
-        """
-        stored = (source.review or {}).get('review_records')
-        document = (ReviewDocument.from_payload(stored) if isinstance(stored, dict)
-                    else ReviewDocument.from_session_source(source, mapping))
-        if document.source_id != source.id:
-            raise ValueError('Review notes belong to another source: {}'.format(
-                document.source_id))
-        return document
-
-    def _bind_review_document(self, source):
-        self._review_adapter = None
-        if source is None or self.info is None or self._composition is not None:
-            self.review_records_panel.bind(None)
-            return
-        try:
-            mapping = self.info.frame_mapping()
-            bridge = ReviewSurfaceAdapter(
-                self._review_document_for_source(source, mapping), mapping)
-            bridge.push(self.surface)
-        except (ValueError, TypeError, ReviewProjectionError) as exc:
-            self.review_records_panel.bind(None)
-            self.status_lbl.setText('Could not restore review records: {}'.format(exc))
-            return
-        self._review_adapter = bridge
-        self._refresh_review_records()
-
-    def _refresh_review_records(self, select_id=None):
-        bridge = self._review_adapter
-        document = bridge.document if bridge is not None else None
-        if select_id is None and document is not None:
-            select_id = self.review_records_panel.selected_id()
-        self.review_records_panel.bind(document, selected_id=select_id)
-
-    def _persist_review_document(self):
-        bridge = self._review_adapter
-        current = self.session_controller.current
-        if (bridge is None or current is None or
-                bridge.document.source_id != current.id):
-            return False
-        mapping = bridge.frame_mapping
-        drawings = {
-            str(mapping.display_to_source(int(frame))): strokes
-            for frame, strokes in self.surface.drawing_data().items()}
-        changed = self.session_controller.update_review({
-            'review_records': bridge.document.to_payload(),
-            'drawings': drawings,
-        }, source_id=current.id)
-        # Merely capturing or reselecting an unchanged review must not arm a
-        # recovery write. SessionController compares the complete snapshot.
-        if changed:
-            self._schedule_scene_state_save()
-        return changed
-
-    def _commit_review_projection(self, edited_frame=None):
-        bridge = self._review_adapter
-        if bridge is None or self._restoring_review:
-            return ()
-        selected = self.surface.selected_shape_ids()
-        try:
-            changed = bridge.pull(self.surface, edited_frame=edited_frame)
-        except (ReviewProjectionError, PermissionError, ValueError) as exc:
-            # Locked/hidden layers cannot be changed by manipulating their
-            # stale surface items, and remote merge generations win atomically.
-            bridge.push(self.surface)
-            self.status_lbl.setText('Review edit not applied: {}'.format(exc))
-            return ()
-        if changed:
-            self.surface.select_shape_ids(selected)
-            self._persist_review_document()
-            self._refresh_review_records()
-        return changed
-
-    def _on_shape_selection_changed(self, shape_ids):
-        bridge = self._review_adapter
-        if not bridge or not shape_ids:
-            return
-        note_id = bridge.note_id_for_shape(shape_ids[0])
-        if note_id:
-            self.review_records_panel.select_note(note_id)
-
-    def _on_review_note_selected(self, note_id):
-        bridge = self._review_adapter
-        note = bridge.document.get(note_id) if bridge else None
-        if note is None:
-            return
-        frame = bridge._display_frame(note)
-        if self.player.current_frame != frame and frame >= 0:
-            self._scrub(frame)
-        if note.strokes:
-            self.surface.select_shape_ids([s['id'] for s in note.strokes])
-
-    def _on_new_review_note(self):
-        if self.info is None or self._composition is not None:
-            return
-        if self._review_adapter is None:
-            self._bind_review_document(self.session_controller.current)
-        bridge = self._review_adapter
-        if bridge is None:
-            return
-        try:
-            frame = int(self.player.current_frame)
-            note = bridge.document.add({
-                'source_id': bridge.document.source_id,
-                'frame': frame,
-                'source_frame': bridge._source_frame(frame),
-                'body': 'Review note', 'status': 'open', 'priority': 'normal'})
-            bridge.push(self.surface)
-            self._persist_review_document()
-            self._refresh_review_records(note.id)
-        except (ValueError, PermissionError, ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not create review note: {}'.format(exc))
-
-    def _on_review_note_saved(self, note_id, fields):
-        bridge = self._review_adapter
-        note = bridge.document.get(note_id) if bridge else None
-        if note is None:
-            return
-        changes = {key: value for key, value in fields.items()
-                   if getattr(note, key) != value}
-        if not changes:
-            return
-        try:
-            bridge.document.update(note_id, **changes)
-            bridge.push(self.surface)
-            self._persist_review_document()
-            self._refresh_review_records(note_id)
-        except (PermissionError, ValueError, KeyError,
-                ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not edit review note: {}'.format(exc))
-            self._refresh_review_records(note_id)
-
-    def _on_review_reply_requested(self, note_id, body):
-        """Persist discussion locally; remote Flow writes always need consent."""
-        bridge = self._review_adapter
-        if (bridge is None or not body.strip() or
-                bridge.document.get(note_id) is None or
-                self.review_records_panel.selected_id() != note_id):
-            return
-        # Reply publication is independent of the main note's Apply Changes
-        # button; do not discard uncommitted body/category/status edits.
-        staged_fields = self.review_records_panel.current_fields()
-        try:
-            bridge.document.add_reply(note_id, body.strip())
-            self._persist_review_document()
-            self.review_records_panel.mark_reply_sent(note_id)
-            self._refresh_review_records(note_id)
-            self.review_records_panel.restore_fields(note_id, staged_fields)
-        except (PermissionError, ValueError, KeyError,
-                ReviewProjectionError) as exc:
-            # Keep the draft if the layer is locked or persistence is rejected.
-            self.status_lbl.setText('Could not add review reply: {}'.format(exc))
-
-    def _on_review_reply_edit_requested(self, note_id, reply_id, body,
-                                        expected_body, expected_modified):
-        """Edit only an unchanged, unsynced local reply; never remote Flow."""
-        bridge = self._review_adapter
-        note = bridge.document.get(note_id) if bridge is not None else None
-        if (note is None or self.review_records_panel.selected_id() != note_id):
-            return
-        original = next((r for r in note.replies if r.id == reply_id), None)
-        if original is None or original.body == body:
-            return  # stale or unchanged editing is never a review autosave
-        staged_fields = self.review_records_panel.current_fields()
-        try:
-            bridge.document.update_reply(
-                note_id, reply_id, body, expected_body=expected_body,
-                expected_modified=expected_modified)
-            self._persist_review_document()
-            acknowledge = getattr(
-                self.review_records_panel, 'mark_reply_updated', None)
-            if callable(acknowledge):
-                acknowledge(note_id, reply_id, body)
-            self._refresh_review_records(note_id)
-            self.review_records_panel.restore_fields(note_id, staged_fields)
-        except (PermissionError, ValueError, KeyError, ReviewProjectionError) as exc:
-            # The draft remains editable so the artist may inspect conflicts
-            # or a locked layer without losing work.
-            self.status_lbl.setText('Could not edit local reply: {}'.format(exc))
-
-    def _on_review_reply_delete_requested(self, note_id, reply_id,
-                                          expected_body, expected_modified):
-        """Delete only a verified unsynced reply from the local review record."""
-        bridge = self._review_adapter
-        note = bridge.document.get(note_id) if bridge is not None else None
-        if (note is None or self.review_records_panel.selected_id() != note_id or
-                all(reply.id != reply_id for reply in note.replies)):
-            return
-        staged_fields = self.review_records_panel.current_fields()
-        try:
-            bridge.document.delete_reply(
-                note_id, reply_id, expected_body=expected_body,
-                expected_modified=expected_modified)
-            self._persist_review_document()
-            acknowledge = getattr(
-                self.review_records_panel, 'mark_reply_deleted', None)
-            if callable(acknowledge):
-                acknowledge(note_id, reply_id)
-            self._refresh_review_records(note_id)
-            self.review_records_panel.restore_fields(note_id, staged_fields)
-        except (PermissionError, ValueError, KeyError, ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not delete local reply: {}'.format(exc))
-
-    def _review_attachment_context(self, note_id, source_id):
-        """Require the same active Source and a saved portable session."""
-        bridge = self._review_adapter
-        controller = self.session_controller
-        current = controller.current
-        if (self._closed or self._composition is not None or
-                bridge is None or current is None or current.id != source_id or
-                bridge.document.source_id != source_id or
-                self.review_records_panel.selected_id() != note_id or
-                bridge.document.get(note_id) is None):
-            raise ValueError('Review Source or selected note changed; select it again.')
-        path = controller.path
-        if (not path or not os.path.isabs(path) or
-                not path.lower().endswith('.frsession') or
-                not os.path.isfile(path) or os.path.islink(path)):
-            raise ValueError('Save this review as a named .frsession before attaching files.')
-        return bridge.document, os.path.dirname(path)
-
-    def _on_review_attachment_add_requested(self, note_id, source_path,
-                                            kind, source_id, expected_revision):
-        """Copy a validated local asset; remote publication is never implicit."""
-        staged_fields = self.review_records_panel.current_fields()
-        try:
-            document, session_dir = self._review_attachment_context(note_id, source_id)
-            document.add_local_attachment(
-                note_id, source_path, session_dir=session_dir,
-                expected_source_id=source_id, expected_revision=expected_revision,
-                kind=kind)
-            self._persist_review_document()
-            self._refresh_review_records(note_id)
-            self.review_records_panel.restore_fields(note_id, staged_fields)
-        except (PermissionError, ValueError, KeyError, OSError, IOError,
-                ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not add local review attachment: {}'.format(exc))
-
-    def _on_review_attachment_remove_requested(self, note_id, attachment_id,
-                                               expected_uri, source_id,
-                                               expected_revision):
-        """Unlink an unsent local reference, not any artist/source asset."""
-        staged_fields = self.review_records_panel.current_fields()
-        try:
-            document, _session_dir = self._review_attachment_context(note_id, source_id)
-            document.remove_local_attachment(
-                note_id, attachment_id, expected_uri=expected_uri,
-                expected_source_id=source_id,
-                expected_revision=expected_revision)
-            self._persist_review_document()
-            self._refresh_review_records(note_id)
-            self.review_records_panel.restore_fields(note_id, staged_fields)
-        except (PermissionError, ValueError, KeyError, OSError, IOError,
-                ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not remove local review attachment: {}'.format(exc))
-
-    def _on_review_layer_updated(self, layer_id, updates):
-        bridge = self._review_adapter
-        layer = bridge.document.layer(layer_id) if bridge else None
-        if layer is None:
-            return
-        changes = {key: value for key, value in updates.items()
-                   if getattr(layer, key) != value}
-        if not changes:
-            return
-        try:
-            bridge.document.update_layer(layer_id, **changes)
-            bridge.push(self.surface)
-            self._persist_review_document()
-            self._refresh_review_records()
-        except (PermissionError, ValueError, ReviewProjectionError) as exc:
-            self.status_lbl.setText('Could not change review layer: {}'.format(exc))
-            self._refresh_review_records()
-
-    def _shotgrid_review_context(self):
-        """Return immutable remote publication context from the active source.
-
-        Never publish a note inferred solely from the current movie filename.
-        The Flow panel also verifies that its selected remote Version matches
-        the persisted Source.metadata.shotgrid identity.
-        """
-        source = self.session_controller.current
-        bridge = self._review_adapter
-        document = (bridge.document if bridge is not None and source is not None and
-                    bridge.document.source_id == source.id else None)
-        return source, document, self.review_records_panel.selected_id()
 
     def _link_shotgrid_version(self, version, site, project, shot, path):
         """Attach real Flow Version identity to an existing logical Source."""
@@ -2787,60 +2098,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                                                        source_id=source.id)
         self._schedule_scene_state_save()
 
-    def _on_shotgrid_published(self, report, outbox):
-        """Acknowledge notes only if their content still matches publication.
-
-        A reviewer can edit/switch sources while ShotGrid is processing. A
-        successful remote write is never proof that newer local edits are
-        synced. Only the same stable source/version/note ID AND the exact
-        published content hash can receive a remote reference.
-        """
-        for publication in report.results:
-            if (publication.kind != 'note' or publication.state != 'done' or
-                    not publication.remote_id or not publication.note_id):
-                continue
-            source = self.session_controller.session.source(publication.source_id)
-            if source is None:
-                continue
-            identity = (source.metadata or {}).get('shotgrid') or {}
-            if (identity.get('site') != outbox.site or
-                    identity.get('version_id') != publication.version_id):
-                continue
-            bridge = (self._review_adapter if self._review_adapter is not None and
-                      self._review_adapter.document.source_id == source.id else None)
-            try:
-                document = (bridge.document if bridge is not None else
-                            self._review_document_for_source(source, None))
-                note = document.get(publication.note_id)
-                if note is None:
-                    continue
-                content = note.body.rstrip() + '\n\n' + (
-                    '[FrameReviewer-Review:{}]'.format(publication.id))
-                canonical = json.dumps(['FrameReviewer', content],
-                                       ensure_ascii=False, sort_keys=True,
-                                       separators=(',', ':'))
-                checksum = hashlib.sha256(canonical.encode('utf-8')).hexdigest()
-                if checksum != publication.content_hash:
-                    continue  # edited since enqueue, retain local dirty note
-                document.update(note.id, remote_ref={
-                    'site': outbox.site,
-                    'type': 'Note',
-                    'id': publication.remote_id,
-                    'version_id': publication.version_id})
-                document.mark_synced([note.id])
-                self.session_controller.update_review({
-                    'review_records': document.to_payload()}, source_id=source.id)
-                if bridge is not None:
-                    selected = self.surface.selected_shape_ids()
-                    bridge.push(self.surface)
-                    self.surface.select_shape_ids(selected)
-                    self._refresh_review_records(note.id)
-                self._schedule_scene_state_save()
-            except (ValueError, TypeError, PermissionError, ReviewProjectionError):
-                # A conflict/locked layer or bad legacy payload must remain
-                # locally dirty for explicit resolution, not silently vanish.
-                continue
-
     def _capture_current_review(self):
         """Save live widget state in the current Source using source-frame keys."""
         if (self.info is None or self._restoring_review or
@@ -2850,10 +2107,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         source = controller.current
         if source is None:
             return
-        # External scripts and old sessions may call set_drawing_data()
-        # directly, without emitting PlaybackSurface.edited. Reconcile such
-        # deliberate differences before serializing the authoritative records.
-        self._commit_review_projection()
         mapping = self.info.frame_mapping()
         def to_source(display_index):
             return mapping.display_to_source(display_index)
@@ -2874,9 +2127,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'flip_h': bool(self.act_flip_h.isChecked()),
             'flip_v': bool(self.act_flip_v.isChecked()),
         }
-        if (self._review_adapter is not None and
-                self._review_adapter.document.source_id == source.id):
-            review_data['review_records'] = self._review_adapter.document.to_payload()
         controller.update_review(review_data, source_id=source.id)
 
     def _restore_current_review(self, source):
@@ -2907,7 +2157,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     mapping.source_to_display(int(frame)): strokes
                     for frame, strokes in drawings.items()}
                 self.surface.set_drawing_data(display_drawings, replace=True)
-            self._bind_review_document(source)
             frame = to_display('source_frame', 'frame', 0)
             self.player.seek(max(0, min(self.player.frame_count - 1, frame)))
             crop = review.get('crop')
@@ -2957,123 +2206,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'FrameReviewer Recovery (*.frsession);;All Files (*)')
         if path:
             self._open_session(path, remember_recent=True)
-
-    def _timeline_issues(self, result, title):
-        if not result.issues:
-            return
-        lines = ['[{}] {}: {}'.format(issue['severity'], issue['code'],
-                                       issue['message']) for issue in result.issues]
-        self.status_lbl.setText('{}: {} interchange notices'.format(
-            title, len(lines)))
-        dialog = QtWidgets.QMessageBox(self)
-        dialog.setWindowTitle(title)
-        dialog.setIcon(QtWidgets.QMessageBox.Warning)
-        dialog.setText('{} interchange notices; inspect unsupported edits before delivery.'.format(
-            len(lines)))
-        dialog.setDetailedText('\n'.join(lines))
-        dialog.exec_()
-
-    def _import_timeline(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, 'Import edit timeline', self._notes_directory(),
-            'Edit Timelines (*.edl *.otio *.otioz);;All Files (*)')
-        if not path:
-            return
-        from ..media import interchange
-        try:
-            if path.lower().endswith('.edl'):
-                with open(path, 'r', encoding='utf-8-sig') as stream:
-                    data = stream.read()
-                fps = (self.info.fps_rational if self.info is not None else '24')
-                result = interchange.import_edl(data, fps=fps)
-            else:
-                result = interchange.import_otio(path)
-        except (OSError, IOError, TypeError, ValueError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Timeline import failed', str(exc))
-            return
-        if not result.ok or result.session is None:
-            self._timeline_issues(result, 'Timeline import failed')
-            return
-        # Preview warnings are not consent to publish a lossy approximation.
-        # Keep the original import diagnostics across Save Session As/reopen so
-        # the durable v4 exporter can prove that no omitted transition, edit or
-        # track was silently represented as a hard cut.
-        result.session.metadata.setdefault('interchange', {})[
-            'import_issues'] = copy.deepcopy(result.issues)
-        self._capture_current_review()
-        self.player.stop_all(wait=True)
-        self.info = None
-        self.surface.clear()
-        controller = self.session_controller
-        controller.replace_session(result.session)
-        if result.composition is not None:
-            controller.set_view(interchange_composition=result.composition.to_dict(),
-                                comparison_mode=result.composition.mode,
-                                composition_active=True)
-        self.playlist_panel.set_session(controller)
-        source = controller.current
-        path_to_load = controller.resolved_path(source) if source is not None else None
-        if path_to_load and os.path.isfile(path_to_load):
-            self._load_path(path_to_load)
-            # An imported edit is a *record* timeline, not a collection of
-            # unrelated sources. Apply the actual trims/gaps immediately;
-            # simply opening its first reel would preview the wrong material.
-            if result.composition is not None:
-                self.playlist_panel._emit_composition()
-        else:
-            self._set_media_window_title(path)
-            self.status_lbl.setText('Timeline imported with offline sources. Relink from Playlist.')
-        self._show_playlist()
-        self._timeline_issues(result, 'Timeline imported')
-        self._schedule_scene_state_save()
-
-    def _export_timeline(self):
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(
-            self, 'Export edit timeline', self._notes_directory(),
-            'Edit Decision List (*.edl);;OpenTimelineIO (*.otio)')
-        if not path:
-            return
-        from ..media import interchange
-        session = self.session_controller.session
-        composition = self._composition
-        if composition is None and session.view.get('interchange_composition'):
-            try:
-                composition = composition_mod.Composition.from_dict(
-                    session.view['interchange_composition'])
-            except (ValueError, TypeError, KeyError):
-                composition = None
-        try:
-            if path.lower().endswith('.otio'):
-                result = interchange.export_otio(session, composition)
-            else:
-                if not path.lower().endswith('.edl'):
-                    path += '.edl'
-                result = interchange.export_edl(session, composition)
-            if not result.ok:
-                self._timeline_issues(result, 'Timeline export rejected')
-                return
-            lossy = interchange.lossy_export_issues(result)
-            if lossy:
-                details = '\n'.join('{}: {}'.format(
-                    issue.get('code'), issue.get('message')) for issue in lossy)
-                if QtWidgets.QMessageBox.question(
-                        self, 'Confirm lossy timeline export',
-                        'This EDL/OTIO cannot represent every edit exactly. '
-                        'Publishing it may change source timing, overlaps or '
-                        'transitions:\n\n{}\n\nExport this explicitly '
-                        'approximate interchange anyway?'.format(details),
-                        QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                        QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                    self.status_lbl.setText('Timeline export cancelled: '
-                                            'unapproved lossy edits.')
-                    return
-            interchange.write_interchange_atomic(path, result)
-        except (OSError, IOError, TypeError, ValueError, ImportError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Timeline export failed', str(exc))
-            return
-        self._timeline_issues(result, 'Timeline export')
-        if result.ok:
-            self.status_lbl.setText('Exported timeline: {}'.format(path))
 
     def _open_session(self, path, remember_recent=False):
         try:
@@ -3285,63 +2417,15 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.session_controller.set_view(comparison_parameters=dict(parameters))
         if self._composition is not None:
             self._composition.parameters.update(parameters)
-        active = getattr(self.player, '_source', None)
-        if active is not None and hasattr(active, 'set_comparison'):
-            active.set_comparison(**parameters)
+        if isinstance(self.player.cache, CompositeCache):
+            self.player.cache.set_parameters(parameters)
             self.player.seek(self.player.current_frame)
         self._schedule_scene_state_save()
-
-    def _align_comparison_view_geometry(self, source, mode):
-        """Keep Qt physical geometry aligned after an in-place mode switch.
-
-        GRID intentionally stretches each tile and uses square canvas pixels.
-        The other modes use member one's original physical reference field,
-        including reference-space selected A/B and Flicker. Reusing warm
-        decoders must not leave GRID's PAR=1 behind when switching to A/B.
-        This is presentation only; no Source review, Session or notes mutate.
-        """
-        geometries = getattr(source, '_member_geometries', ())
-        if not geometries or geometries[0] is None:
-            return
-        try:
-            from fractions import Fraction
-            ratios = [Fraction(str(item[2])) for item in geometries
-                      if item is not None]
-            if not ratios:
-                return
-            mixed = len(set(ratios)) > 1
-            # GRID has a square-pixel cell canvas even when *every* member
-            # independently declares the SAME non-square PAR; the tiles are
-            # stretched intentionally, not placed into a reference field.
-            target = 1.0 if mode == composition_mod.GRID else float(ratios[0])
-            previous = self.surface.image_geometry()
-            self.surface.set_image_geometry(target, previous.rotation)
-            if mode == composition_mod.GRID:
-                self.status_lbl.setToolTip(
-                    'Grid stretches members into square-pixel cells. '
-                    'Managed output still requires verified input geometry, '
-                    'native color and a supported output format.')
-            elif mixed and mode in (composition_mod.A_B, composition_mod.FLICKER):
-                self.status_lbl.setToolTip(
-                    'A/B and Flicker use the first Source physical field. '
-                    'Unequal-PAR managed export requires an actually presented '
-                    'native-precision reference-field frame; Qt-only fallback '
-                    'cannot prove matching output.')
-            elif mixed:
-                self.status_lbl.setToolTip(
-                    'Live CPU comparison rectifies source-specific PAR to '
-                    'the first Source physical image field; outside-member pixels '
-                    'are transparent. Managed export has its own strict gate.')
-        except (TypeError, ValueError, OverflowError, ZeroDivisionError):
-            # Invalid source geometry must remain rejected by export preflight;
-            # never replace its display interpretation with a guessed PAR.
-            return
 
     def _load(self, info):
         self._navigation_generation += 1
         if not self._scene_restore_loading:
             scene_state.invalidate_pending_restore(self)
-        info = self._exr_display_canvas_info(info)
         old_source = self.session_controller.current
         if old_source is not None and self.info is not None:
             self._capture_current_review()
@@ -3384,13 +2468,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.sync_btn.setChecked(False)
         self._cancel_tracking_job()
         self._suspend_undo = True   # loading clears drawings; not an undo step
-        self._review_adapter = None
-        self.review_records_panel.bind(None)
         self.info = info
-        # Audio delivery always requires a new, source-specific opt-in;
-        # changing media must never reuse a prior selected soundtrack.
-        self.export_preserve_audio_cb.setChecked(False)
-        self._sync_export_audio_controls()
         self._sync_missing_frame_menu()
         self.surface.set_placeholder_visible(False)
         self._clear_tracking(update=False)
@@ -3400,7 +2478,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.stabilize_view_cb.setChecked(False)
         self.stabilize_view_cb.blockSignals(False)
         self.waveform_job.cancel()
-        self._invalidate_record_waveform()
         self.thumb_job.cancel()
         self._task_end('thumbs')
         self._task_end('waveform')
@@ -3422,10 +2499,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._current_flip_h = False
         self._current_flip_v = False
 
-        active_audio = ((source.audio or {}).get('route') if source is not None and
-                        not self._applying_composition else None)
-        self._apply_source_color_pipeline(source)
-        self.player.load(info, audio_route=active_audio or AudioRoute())
+        self.player.load(info)
         # The primary viewport, annotations, crop guides and pixel inspector
         # share one PAR+orientation matrix. Decoder pixels stay native; do not
         # bake a display-only quarter-turn into source IDs or review geometry.
@@ -3498,8 +2572,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 self.playlist_panel.set_active_path(info.path)
         if not self._applying_composition and source is not None:
             self._restore_current_review(source)
-            if self._review_adapter is None:
-                self._bind_review_document(source)
         # A direct single-Source load is NEVER still the old comparison/record
         # timeline, even if that Source happened to be a member of it. Retaining
         # the old Composition here would let an Export UI action unknowingly
@@ -3514,7 +2586,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 (self.session_controller.source_for_path(info.path) is not None and
                  m.source_id == self.session_controller.source_for_path(info.path).id)
                 for m in comp.members)):
-            self._comparison_presented_receipt = None
             self._clear_composition()
         elif comp is not None:
             if comp.mode == composition_mod.SEQUENCE:
@@ -3560,24 +2631,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 'this Qt raster view currently uses data-window-local '
                 'coordinates. Offset/display-canvas placement and managed '
                 'export require explicit geometric rectification.')
-
-    @staticmethod
-    def _unsafe_exr_delivery(info):
-        """Return the unsupported EXR feature instead of silently flattening."""
-        from ..media import exr
-        if info is None or not exr.is_exr(info.path):
-            return ''
-        meta = info.metadata or {}
-        actual = (0, 0, info.width, info.height)
-        for key in ('data_window', 'display_window'):
-            value = meta.get(key)
-            if value is not None and tuple(value) != actual:
-                return '{} differs from zero-origin output raster'.format(key)
-        if meta.get('exr_part_count', 1) != 1:
-            return 'native multipart EXR selection is not preserved by FFmpeg output'
-        if meta.get('exr_selection_explicit') or meta.get('exr_layer') not in (None, ''):
-            return 'named/explicit EXR color layer is not verified in FFmpeg output'
-        return ''
 
     def _set_view_rotation(self, rotation):
         """Rotate image/overlays as one affine viewport without rewriting notes.
@@ -3627,96 +2680,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             act.setChecked(name == mode)
             act.setEnabled(available)
             act.blockSignals(False)
-
-    def _effective_color_state(self, source=None):
-        """Declare EXR input as linear unless the Source explicitly overrides."""
-        if source is None:
-            source = self.session_controller.current
-        data = copy.deepcopy(source.color or {}) if source is not None else {}
-        path = (source.active_path() if source is not None else
-                self.info.path if self.info is not None else '')
-        if not data.get('input_space'):
-            data['input_space'] = ('linear' if str(path).lower().endswith('.exr')
-                                   else 'sRGB')
-        return ColorPipelineState.from_dict(data)
-
-    def _apply_source_color_pipeline(self, source=None):
-        state = self._effective_color_state(source)
-        if hasattr(self.surface, 'set_color_pipeline_state'):
-            self.surface.set_color_pipeline_state(state)
-        return state
-
-    def _show_color_pipeline(self):
-        """Edit source-owned interpretation; do not conflate it with 8-bit grade."""
-        source = self.session_controller.current
-        if source is None or self.info is None or self._composition is not None:
-            return
-        state = self._effective_color_state(source)
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Source Color Pipeline')
-        dialog.resize(420, 280)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        info = QtWidgets.QLabel(
-            'Precision EXR uses source → working → display before the monitor '
-            'preview. OCIO is optional; unsupported configurations are reported, '
-            'never silently treated as managed. Specify source alpha association '
-            'before exporting RGBA media.')
-        info.setWordWrap(True)
-        layout.addWidget(info)
-        form = QtWidgets.QFormLayout()
-        controls = {}
-        for key, title, values in (
-                ('input_space', 'Input', ('linear', 'sRGB', 'raw')),
-                ('working_space', 'Working', ('linear', 'sRGB')),
-                ('display_space', 'Display space', ('sRGB', 'linear')),
-                ('alpha_mode', 'Alpha association',
-                 ('straight', 'premultiplied', 'opaque'))):
-            combo = QtWidgets.QComboBox()
-            for value in values:
-                combo.addItem(value, value)
-            current = getattr(state, key)
-            if combo.findData(current) < 0:
-                combo.addItem(current, current)
-            combo.setCurrentIndex(combo.findData(current))
-            controls[key] = combo
-            form.addRow(title, combo)
-        for key, title in (('config', 'OCIO config path'),
-                           ('display', 'OCIO display'), ('view', 'OCIO view'),
-                           ('look', 'OCIO look')):
-            field = QtWidgets.QLineEdit(str(getattr(state, key) or ''))
-            if key == 'config':
-                field.setPlaceholderText('Optional; leave blank for built-in sRGB/linear')
-            controls[key] = field
-            form.addRow(title, field)
-        layout.addLayout(form)
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        result = dialog.exec_() if hasattr(dialog, 'exec_') else dialog.exec()
-        if result != QtWidgets.QDialog.Accepted:
-            return
-        values = state.to_dict()
-        for key, field in controls.items():
-            values[key] = (field.currentData() if isinstance(field, QtWidgets.QComboBox)
-                           else field.text().strip())
-        try:
-            updated = ColorPipelineState.from_dict(values)
-            if (updated.config and not os.path.isfile(os.path.expanduser(
-                    os.path.expandvars(updated.config)))):
-                raise ValueError('OCIO config file not found.')
-            if (updated.display or updated.view or updated.look) and not updated.config:
-                raise ValueError('An OCIO config is required for a display/view/look.')
-        except (ValueError, TypeError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Invalid color pipeline', str(exc))
-            return
-        if updated.to_dict() == state.to_dict():
-            return  # no-op: do not mark the source dirty or autosave
-        source.color = updated.to_dict()
-        self.session_controller.dirty = True
-        self._apply_source_color_pipeline(source)
-        self._schedule_scene_state_save()
 
     def _set_missing_frame_policy(self, policy):
         """Rebuild one source's frame map, retaining notes and source identity.
@@ -3798,8 +2761,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                    self.blank_drawing_btn, self.delete_all_notes_btn,
                    self.prev_drawing_btn, self.next_drawing_btn,
                    self.import_notes_btn, self.export_notes_btn,
-                   self.composition_combo, self.color_btn, self.color_pipeline_btn,
-                   self.export_color_stage, self.fit_btn,
+                   self.composition_combo, self.fit_btn,
                    self.zoom_out_btn, self.zoom_in_btn,
                    self.clear_crop_btn, self.crop_overlay_check,
                    self.review_thumbs_check, self.review_wave_check,
@@ -3882,278 +2844,21 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         layout.addWidget(buttons)
         dialog.exec_()
 
-    def _set_pixel_magnifier_visible(self, enabled):
-        """User-opt-in read-only inspection, never an annotation/Session edit."""
-        self.surface.set_pixel_magnifier(bool(enabled), scale=12, radius=4)
-        if not enabled:
-            self.pixel_magnifier_panel.hide()
-
-    def _on_pixel_magnifier_changed(self, reading):
-        """Present latest display pixels, with original precision only if proven.
-
-        This floating viewport child deliberately ignores mouse input; even
-        over a crop/brush/pin the original pixel hit-test stays unchanged.
-        """
-        if (not reading or not self.act_pixel_magnifier.isChecked() or
-                not isinstance(reading, dict)):
-            self.pixel_magnifier_panel.hide()
-            return
-        raster = reading.get('image')
-        if not isinstance(raster, QtGui.QImage) or raster.isNull():
-            self.pixel_magnifier_panel.hide()
-            return
-        sample = reading.get('sample') or {}
-        if not isinstance(sample, dict):
-            self.pixel_magnifier_panel.hide()
-            return
-        generation = reading.get('generation')
-        last = getattr(self, '_pixel_magnifier_generation', -1)
-        if (type(generation) is int and generation < last):
-            return  # late callback may not replace newer presented pixels
-        if type(generation) is int:
-            self._pixel_magnifier_generation = generation
-        self.pixel_magnifier_image.setPixmap(QtGui.QPixmap.fromImage(raster))
-        center = reading.get('center') or (None, None)
-        if len(center) != 2:
-            center = (None, None)
-        pixel_text = 'Display ({}, {}) · 8-bit preview'.format(*center)
-        if sample.get('source_rgba') is not None:
-            values = sample['source_rgba']
-            native_text = 'Native {} {} · signed frame {} · RGBA {}'.format(
-                sample.get('source_dtype', '?'),
-                sample.get('source_stage', '?'),
-                sample.get('source_frame', '?'),
-                ', '.join('{:.5g}'.format(float(v)) for v in values))
-            raw = sample.get('native_storage_rgba')
-            if raw is not None:
-                native_text += ('\nOriginal unnormalized channel storage RGBA: {}'
-                                .format(tuple(raw)))
-        elif sample.get('exr_padding'):
-            native_text = 'EXR canvas padding · no original sample'
-        else:
-            native_text = 'No independently measured native HDR sample'
-        self.pixel_magnifier_details.setText(
-            'Pixel {} : {}'.format(center[0], center[1]))
-        self.pixel_magnifier_panel.setToolTip(
-            pixel_text + '\n' + native_text + '\n'
-            'Nearest-neighbor Display pixel grid only; not GPU HDR monitor proof.')
-        self.pixel_magnifier_panel.adjustSize()
-        viewport = self.surface.viewport()
-        self.pixel_magnifier_panel.move(
-            max(4, viewport.width() - self.pixel_magnifier_panel.width() - 12), 12)
-        self.pixel_magnifier_panel.show()
-        self.pixel_magnifier_panel.raise_()
-
-    def _on_pixel_hovered(self, data):
-        if self.surface.pixel_probes():
-            return  # Active A/B probes follow the presented frame, not the cursor.
-        if not data:
-            self.pixel_lbl.clear()
-            return
-        if 'source_rgba' in data:
-            rgba = data['source_rgba']
-            display_status = (self.surface.display_color_status()
-                              if hasattr(self.surface, 'display_color_status')
-                              else '8-bit preview')
-            self.pixel_lbl.setText(
-                '({},{})  {:.3f}  {:.3f}  {:.3f}  {:.3f}'.format(
-                    data['source_x'], data['source_y'], *rgba))
-            self.pixel_lbl.setToolTip(
-                '{} {} / {} | real source frame {} | original RGBA {}\n'
-                'Displayed SDR RGBA: {}, {}, {}, {} ({}; the monitor is not '
-                'an HDR hardware display).'.format(
-                    data['source_stage'], data['source_dtype'],
-                    data['source_alpha_mode'], data['source_frame'], rgba,
-                    data['r'], data['g'], data['b'], data['a'], display_status))
-            if data.get('exr_absolute_x') is not None:
-                self.pixel_lbl.setToolTip(
-                    self.pixel_lbl.toolTip() +
-                    '\nEXR absolute pixel ({}, {}), displayWindow origin ({}, {})'.format(
-                        data['exr_absolute_x'], data['exr_absolute_y'],
-                        *data['exr_canvas_origin']))
-        else:
-            self.pixel_lbl.setText(
-                '({},{})  R:{:03} G:{:03} B:{:03} A:{:03}'.format(
-                    data['display_x'], data['display_y'],
-                    data['r'], data['g'], data['b'], data['a']))
-            self.pixel_lbl.setToolTip(
-                '{} | source ({}, {}) | frame {}'.format(
-                    data['stage'], data['source_x'], data['source_y'], data['frame']))
-            if data.get('exr_padding'):
-                self.pixel_lbl.setToolTip(
-                    self.pixel_lbl.toolTip() +
-                    '\nEXR display canvas padding, no original native pixel '
-                    'at absolute ({}, {}).'.format(
-                        data['exr_absolute_x'], data['exr_absolute_y']))
-        members = self._original_comparison_pixel_details(data)
-        if members:
-            self.pixel_lbl.setToolTip(self.pixel_lbl.toolTip() + '\n\n' + members)
-
-    def _on_comparison_frame_presented(self, frame):
-        """Capture the sole authoritative presented-picture lineage receipt.
-
-        This happens AFTER Player has delivered the current frame and any
-        immutable precision payload to PlaybackSurface, never on navigation.
-        The QPixmap cacheKey distinguishes a different frame at the same
-        timeline index (reload, source/representation switch or mode redraw).
-        """
-        source = getattr(self.player, '_source', None)
-        pixmap = self.surface.frame_item.pixmap()
-        if source is None or pixmap.isNull():
-            self._comparison_presented_receipt = None
-        else:
-            self._comparison_presented_receipt = (
-                source, int(frame), int(pixmap.cacheKey()))
-
-    def _original_comparison_pixel_details(self, data):
-        """Cached native A/B/Grid samples at a presented image coordinate.
-
-        Display pixels may be a shared working composite. These originals
-        have distinct input-space transforms and must never be confused with
-        a physically calibrated difference or HDR monitor readback. This is
-        read-only UI inspection: no seeks, media jobs or recovery autosaves.
-        """
-        if not data or self._composition is None:
-            return ''
-        source = getattr(self.player, '_source', None)
-        inspect = getattr(source, 'inspect_member_pixels', None)
-        pixmap = self.surface.frame_item.pixmap()
-        if not callable(inspect) or pixmap.isNull():
-            return ''
-        # For the live CompositeSource, a transport seek can advance the
-        # playhead before async media pixels arrive. Never associate a newly
-        # requested signed source frame with old displayed pixels. Tests and
-        # external inspection stubs without a real CompositeSource retain the
-        # public read-only inspection contract.
-        from ..playback.composite_source import CompositeSource
-        if isinstance(source, CompositeSource):
-            receipt = self._comparison_presented_receipt
-            if (receipt is None or receipt[0] is not source or
-                    receipt[1] != int(self.player.current_frame) or
-                    receipt[2] != int(pixmap.cacheKey())):
-                return 'Original comparison source: pending matching presented frame; no stale sample.'
-        # source_x/y can be native full-res for HDR samples. The actual
-        # display canvas is the stable geometry to normalize against.
-        x = data.get('display_pixel_x', data.get('source_x', -1))
-        y = data.get('display_pixel_y', data.get('source_y', -1))
-        if x is None or y is None:
-            return ''
-        try:
-            coordinates = ((float(x) + .5) / pixmap.width(),
-                           (float(y) + .5) / pixmap.height())
-            if isinstance(source, CompositeSource):
-                items = inspect(self.player.current_frame, coordinates,
-                                mode='visible')
-            else:
-                # Existing read-only adapters provide the original two-arg
-                # inspection contract and have no composed pixel-owner mask.
-                # Do not make their working native samples vanish merely
-                # because the new CompositeSource API adds an opt-in mode.
-                items = inspect(self.player.current_frame, coordinates)
-        except (RuntimeError, ValueError, TypeError, IndexError, KeyError):
-            return ''
-        if not items:
-            return 'Comparison original: no visible member under this pixel.'
-        lines = ['Visible comparison pixel contributors (original ungraded values):']
-        for item in items:
-            label = str(item.get('source_id', item.get('member_index', '?')))
-            rgba = item.get('source_rgba')
-            movie_precision = item.get('movie_precision')
-            source_color = item.get('source_color') or {}
-            if not isinstance(source_color, dict):
-                source_color = (source_color.to_dict()
-                                if hasattr(source_color, 'to_dict') else {})
-            if rgba is None:
-                reason = item.get('decoder_status') or item.get('status')
-                if item.get('exr_absolute') is not None:
-                    reason = '{} at signed EXR pixel {}'.format(
-                        reason, item['exr_absolute'])
-                lines.append('{} · {} (no invented native HDR sample)'.format(
-                    label, reason))
-            else:
-                lines.append('{} · signed frame {} · ({}, {}) · {} {} · {}'
-                             ' · RGBA {:.4g}, {:.4g}, {:.4g}, {:.4g}'.format(
-                    label, item['source_frame'], item['x'], item['y'],
-                    item['source_dtype'], item['source_stage'],
-                    source_color.get('input_space', 'unspecified input'), *rgba))
-                if item.get('native_storage_rgba') is not None:
-                    lines.append('  Original channel storage {} (source dtype, '
-                                 'not converted Display RGB).'.format(
-                                     tuple(item['native_storage_rgba'])))
-                if movie_precision:
-                    lines.append('  {} · decoded movie SDR samples; not '
-                                 'scene-linear HDR or hardware monitor proof.'
-                                 .format(movie_precision))
-        lines.append('Original values may use different input color spaces; '
-                     'comparison output is shared working light.')
-        return '\n'.join(lines)
-
-    def _on_pixel_probes_changed(self, samples):
-        """Re-sample pinned locations only from the actual presented pixels.
-
-        Precision deltas are meaningful in matching source space or in the
-        composited working space. Differently interpreted source plates are
-        compared in the displayed SDR domain rather than as raw float RGB.
-        """
-        samples = {key: value for key, value in (samples or {}).items() if value}
-        if not samples:
-            self.pixel_lbl.clear()
-            return
-        parts = []
-        details = []
-        for slot in ('A', 'B'):
-            data = samples.get(slot)
-            if data is None:
-                continue
-            rgba = data.get('source_rgba')
-            if rgba is not None:
-                parts.append('{}({},{}) {:.3f}/{:.3f}/{:.3f}'.format(
-                    slot, data['source_x'], data['source_y'], *rgba[:3]))
-                details.append('{}: {} {} frame {} RGBA {}\n'.format(
-                    slot, data['source_stage'], data['source_dtype'],
-                    data['source_frame'], rgba))
-            else:
-                parts.append('{}({},{}) {:03}/{:03}/{:03}'.format(
-                    slot, data['source_x'], data['source_y'],
-                    data['r'], data['g'], data['b']))
-                details.append('{}: Display 8-bit RGBA {}, {}, {}, {}\n'.format(
-                    slot, data['r'], data['g'], data['b'], data['a']))
-            if data.get('exr_absolute_x') is not None:
-                details.append(
-                    '{}: signed EXR pixel ({}, {}), {}\n'.format(
-                        slot, data['exr_absolute_x'], data['exr_absolute_y'],
-                        ('display-only padding, no native source sample'
-                         if data.get('exr_padding') else
-                         'original native source sample')))
-        if len(samples) == 2 and all(key in samples for key in ('A', 'B')):
-            a, b = samples['A'], samples['B']
-            comparable = (a.get('source_rgba') is not None and
-                          b.get('source_rgba') is not None and
-                          a.get('source_stage') == b.get('source_stage') and
-                          (a.get('source_id') == b.get('source_id') or
-                           a.get('source_stage') == 'working'))
-            if comparable:
-                delta = [float(a['source_rgba'][i]) - float(b['source_rgba'][i])
-                         for i in range(3)]
-                stage = a['source_stage']
-                parts.append('Δ{} {:.3f}/{:.3f}/{:.3f}'.format(stage, *delta))
-            else:
-                delta = [a[c] - b[c] for c in ('r', 'g', 'b')]
-                parts.append('Δdisplay {:d}/{:d}/{:d}'.format(*delta))
-                stage = 'display SDR 8-bit (source spaces differ or lack precision)'
-            details.append('A − B: {} RGB delta {}; values are not a hardware HDR readback.'.format(
-                stage, delta))
-        self.pixel_lbl.setText('  |  '.join(parts))
-        for slot in ('A', 'B'):
-            if slot in samples:
-                extra = self._original_comparison_pixel_details(samples[slot])
-                if extra:
-                    details.append('\n{} position:\n{}'.format(slot, extra))
-        self.pixel_lbl.setToolTip(''.join(details) + '\n' +
-                                  self.surface.display_color_status())
-
     def _show_playback_diagnostics(self):
-        snapshot = self.player.diagnostics_snapshot()
+        player = self.player
+        cache = player.cache
+        snapshot = {
+            'fps': player.fps, 'frame_count': player.frame_count,
+            'current_frame': player.current_frame, 'playing': player.playing,
+            'speed': player.speed, 'loop_mode': player.loop_mode,
+            'timing': player.playback_policy,
+            'cache': None if cache is None else {
+                'mode': cache.mode,
+                'frames': sum(b - a + 1 for a, b in cache.cached_ranges()),
+                'capacity_frames': cache.capacity,
+                'decode_size': list(cache.size),
+                'ranges': [list(r) for r in cache.cached_ranges()]},
+        }
         if self.info is not None:
             snapshot['source_timeline'] = {
                 'path': self.info.path,
@@ -4162,12 +2867,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 'missing_frame_policy': getattr(self.info, 'missing_policy', 'skip'),
                 'missing_frame_count': getattr(self.info, 'missing_frame_count', 0),
             }
-            sequence = getattr(self.player, '_source', None)
-            if sequence is not None and hasattr(sequence, 'frame_status'):
-                snapshot['source_timeline']['current_status'] = sequence.frame_status(
-                    self.player.current_frame)
-        if hasattr(self.surface, 'display_color_status'):
-            snapshot['viewer_color_status'] = self.surface.display_color_status()
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle('Playback Diagnostics')
         dialog.resize(560, 420)
@@ -4383,9 +3082,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.player.seek(frame)
 
     def _on_frame_changed(self, frame):
-        if (self._comparison_presented_receipt is not None and
-                self._comparison_presented_receipt[1] != int(frame)):
-            self._comparison_presented_receipt = None
         previous = self._history_frame
         self._history_frame = int(frame)
         if (previous != frame and not self._suspend_undo and
@@ -4404,73 +3100,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.frame_lbl.setText('{} / {}'.format(frame, self.player.frame_count - 1))
         if self.info is not None:
             frame_source = self.info.frame_mapping().display_to_source(frame)
-            sequence = getattr(self.player, '_source', None)
-            status = (sequence.frame_status(frame)
-                      if sequence is not None and hasattr(sequence, 'frame_status')
-                      else {})
-            if status.get('kind') == 'hole':
-                detail = 'Intentional sequence hole — {} policy'.format(
-                    status.get('policy', 'unknown'))
-            elif status.get('kind') == 'decode_error':
-                detail = 'Decoder failure — {}'.format(status.get('reason', 'unknown'))
+            if self._composition is not None:
+                self.frame_lbl.setToolTip('Playlist frame {}'.format(frame))
             else:
-                detail = 'Available source frame'
-            record_bin = self._record_waveform_bins.get(int(frame))
-            identity = None
-            if (sequence is not None and
-                    self._composition is not None and
-                    self._composition.mode == composition_mod.SEQUENCE and
-                    self._composition.record_timeline and
-                    hasattr(sequence, 'record_frame_identity')):
-                try:
-                    identity = sequence.record_frame_identity(int(frame))
-                except (ValueError, IndexError, KeyError, TypeError):
-                    identity = None
-            if identity is not None:
-                kind = identity.get('kind')
-                if kind == 'record_gap':
-                    detail = ('Intentional record gap · no source decode; '
-                              'viewer black is opaque, managed export gap '
-                              'is transparent')
-                elif identity.get('source_id') is None:
-                    detail = '{} · no source sample'.format(kind)
-                else:
-                    detail = ('edit #{}, Source {}, original frame {}, decoder '
-                              'index {}, status {}'.format(
-                                  identity['occurrence_index'] + 1,
-                                  identity['source_id'],
-                                  identity['source_frame'],
-                                  identity.get('decode_index'), kind))
-                    if identity.get('source_kind'):
-                        detail += ' ({})'.format(identity['source_kind'])
-                self.frame_lbl.setToolTip('Record {} · {}'.format(frame, detail))
-            elif (record_bin is not None and
-                    self._record_waveform_edit_key == self._record_audio_edit_key()):
-                if record_bin['kind'] == 'record_gap':
-                    detail = 'Record gap · independently verified PCM silence'
-                else:
-                    detail = ('Occurrence {} · Source {} · original frame {} '
-                              '· selected {} · samples {}–{}'.format(
-                                  record_bin['occurrence_id'],
-                                  record_bin['source_id'],
-                                  record_bin['source_frame'],
-                                  record_bin['source_label'],
-                                  record_bin['start_sample'],
-                                  record_bin['end_sample'] - 1))
-                self.frame_lbl.setToolTip('Record {} · {}. Physical sound '
-                                          'device audition is not verified.'.format(
-                                              frame, detail))
-            else:
-                self.frame_lbl.setToolTip('Source frame {} · {}'.format(
-                    frame_source, detail))
-            if (record_bin is not None and identity is not None and
-                    self._record_waveform_edit_key == self._record_audio_edit_key()):
-                self.frame_lbl.setToolTip(
-                    self.frame_lbl.toolTip() +
-                    ' · Selected PCM: {} · sample frames {}–{} · verified '
-                    'waveform only; physical playback unverified'.format(
-                        record_bin['source_label'], record_bin['start_sample'],
-                        record_bin['end_sample'] - 1))
+                self.frame_lbl.setToolTip('Source frame {}'.format(frame_source))
         self.timeline.set_frame(frame)
         self.surface.set_current_frame(frame)
         self._sync_maya_from_player(frame)
@@ -4507,7 +3140,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """A drawing/erase change was committed; record it as one undo step."""
         if self._suspend_undo:
             return
-        self._commit_review_projection(edited_frame=frame)
         before = self._drawing_snapshot
         after = self.surface.snapshot_drawings()
         if before == after:
@@ -4530,7 +3162,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             if frame is not None and frame >= 0:
                 self._scrub(frame)
             self.surface.restore_drawings(snapshot)
-            self._commit_review_projection()
         finally:
             self._suspend_undo = False
         self._drawing_snapshot = self.surface.snapshot_drawings()
@@ -4784,67 +3415,30 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         return os.path.expanduser('~')
 
     def _install_notes_payload(self, payload, replace=True):
-        """Import schema v1/v2 + rich records into the current logical source.
-
-        A note file may originate in a different session with another Source.id.
-        Rebinding never changes a note's real source frame or original shape
-        identity; source identity becomes the destination logical source.
-        A merge stages all records before updating the viewer/session, so one
-        malformed or locked record cannot leave a partially imported review.
-        """
-        source = self.session_controller.current
-        if source is None or self.info is None or self._composition is not None:
+        """Load a notes JSON onto the current source, keyed by source frame."""
+        if self.info is None or self._composition is not None:
             raise ValueError('Open a single review source before importing notes.')
         mapping = self.info.frame_mapping()
-        incoming = ReviewDocument.from_payload(payload)
-        data = incoming.to_payload()
-        data.pop('review_records', None)
-        data['source']['id'] = source.id
-        data['source']['start_frame'] = int(mapping.first_source)
-        data['source']['path'] = self.info.path
-        for note in data.get('notes', []):
-            note['source_id'] = source.id
-            note['frame'] = int(mapping.source_to_display(int(note['source_frame'])))
-        incoming = ReviewDocument.from_payload(data)
-        if replace:
-            staged = incoming
-        else:
-            original = (self._review_adapter.document if self._review_adapter is not None
-                        else self._review_document_for_source(source, mapping))
-            staged = ReviewDocument.from_payload(original.to_payload())
-            for layer in incoming.layers:
-                if staged.layer(layer.id) is None:
-                    staged.add_layer(layer)
-            for note in incoming.notes:
-                data = note.to_dict()
-                if staged.get(note.id) is not None:
-                    data['derived_from'] = note.id
-                    data['id'] = str(uuid.uuid4())
-                    data.pop('remote_ref', None)
-                    for stroke in data['strokes']:
-                        stroke['derived_from'] = stroke['id']
-                        stroke['id'] = str(uuid.uuid4())
-                staged.add(data)
-        previous = self._review_adapter
-        selected = self.review_records_panel.selected_id()
-        bridge = ReviewSurfaceAdapter(staged, mapping)
-        try:
-            bridge.push(self.surface)
-        except Exception:
-            if previous is not None:
-                previous.push(self.surface)
-            raise
-        self._review_adapter = bridge
-        self._persist_review_document()
-        self._refresh_review_records(selected)
+        source, notes = note_serialization.parse_notes(payload)
+        by_source = source.get('start_frame') is not None
+        drawings = {}
+        for note in notes:
+            frame = int(note['frame'])
+            if by_source and note.get('source_frame') is not None:
+                try:
+                    frame = mapping.source_to_display(int(note['source_frame']))
+                except (KeyError, ValueError, IndexError):
+                    continue
+            if 0 <= frame < self.info.frame_count:
+                drawings.setdefault(frame, []).extend(note.get('strokes') or [])
+        self.surface.set_drawing_data(drawings, replace=replace)
+        self._capture_current_review()
         self._reset_undo()
-        return len(incoming.notes)
+        return len(drawings)
 
     def _export_notes(self):
-        self._commit_review_projection()
         drawings = self.surface.drawing_data()
-        bridge = self._review_adapter
-        if not drawings and (bridge is None or not bridge.document.notes):
+        if not drawings:
             QtWidgets.QMessageBox.information(
                 self, 'Export notes', 'There are no annotations to export.')
             return
@@ -4858,16 +3452,15 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         if not path.lower().endswith('.json'):
             path += '.json'
-        payload = (bridge.document.to_surface_payload() if bridge is not None else
-                   note_serialization.build_payload(drawings, ({
-                'path': self.info.path,
-                'width': self.info.width,
-                'height': self.info.height,
-                'frame_count': self.info.frame_count,
-                'fps': self.info.fps,
-            } if self.info is not None else {})))
+        source = {}
+        if self.info is not None:
+            source = {'path': self.info.path, 'width': self.info.width,
+                      'height': self.info.height, 'frame_count': self.info.frame_count,
+                      'fps': self.info.fps,
+                      'start_frame': int(self.info.frame_mapping().first_source)}
         try:
-            note_serialization.write_payload(path, payload)
+            note_serialization.write_payload(
+                path, note_serialization.build_payload(drawings, source))
         except (IOError, OSError, TypeError, ValueError) as exc:
             QtWidgets.QMessageBox.critical(self, 'Export notes failed', str(exc))
             return
@@ -4901,7 +3494,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._load(info)
         try:
             self._install_notes_payload(payload, replace=True)
-        except (TypeError, ValueError, PermissionError, ReviewProjectionError) as exc:
+        except (TypeError, ValueError, KeyError, PermissionError) as exc:
             QtWidgets.QMessageBox.critical(self, 'Open notes failed', str(exc))
             return
         if remember_recent:
@@ -4938,7 +3531,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             replace = answer == QtWidgets.QMessageBox.Yes
         try:
             self._install_notes_payload(payload, replace=replace)
-        except (TypeError, ValueError, PermissionError, ReviewProjectionError) as exc:
+        except (TypeError, ValueError, KeyError, PermissionError) as exc:
             QtWidgets.QMessageBox.critical(self, 'Import notes failed', str(exc))
             return
         self.status_lbl.setText(
@@ -4953,223 +3546,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 'Muted' if muted else 'Audio on',
                 'unmute' if muted else 'mute'))
         self.settings.set('playback/muted', bool(muted))
-
-    def _apply_audio_route(self, route):
-        """Persist the selected audio source on the active logical Source."""
-        source = self.session_controller.current
-        if source is None or self.info is None:
-            return
-        route = (route if isinstance(route, AudioRoute)
-                 else AudioRoute.from_dict(route))
-        previous = ((source.audio or {}).get('route')
-                    if isinstance(source.audio, dict) else None)
-        if previous == route.to_dict():
-            return False  # No recovery for identical audio choices.
-        if previous is None:
-            # No explicit route yet: selecting the same effective default
-            # player route merely discovers codec/channel metadata. Discovery
-            # alone is not a user-authored review edit or autosave event.
-            current = self.player.audio_route
-            intent = ('external_path', 'stream_index', 'delay_ms',
-                      'output_layout')
-            if all(getattr(current, key) == getattr(route, key)
-                   for key in intent):
-                return False
-        if not isinstance(source.audio, dict):
-            source.audio = {}
-        source.audio['route'] = route.to_dict()
-        self.session_controller.dirty = True
-        self.player.set_audio_route(route)
-        # The waveform belongs to the *effective selected soundtrack*, not to
-        # the movie's first arbitrary audio track. Route edits invalidate its
-        # cached view; changing the playhead does not.
-        self.waveform_job.cancel()
-        self._invalidate_record_waveform()
-        self._waveform_ready = False
-        self.timeline.clear_waveform()
-        if self.act_wave.isChecked():
-            self._request_waveform()
-        self._schedule_scene_state_save()
-        return True
-
-    def _select_embedded_audio_stream(self):
-        """Choose a stable audio ordinal, preserving FFprobe's container ID.
-
-        Qt5 cannot reliably audition non-default tracks; the selection is
-        still available for opt-in, independently verified Display MP4 export.
-        This is source-owned review intent, never a parallel audio decoder.
-        """
-        import subprocess
-        from ..playback.audio_routing import probe_audio_streams
-        if (self.info is None or self.info.is_sequence or
-                self._composition is not None or
-                self.session_controller.current is None):
-            self.status_lbl.setText('Select an ordinary movie Source to choose audio.')
-            return
-        if self.player.audio_route.external_path:
-            self.status_lbl.setText('Remove external audio before selecting '
-                                    'an embedded movie track.')
-            return
-
-        def bounded_probe(args):
-            options = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                           timeout=15, env=ffmpegtools.media_environment())
-            options.update(ffmpegtools._no_window_kwargs())
-            result = subprocess.run(args, **options)
-            if result.returncode or len(result.stdout) > 256 * 1024:
-                raise ValueError('Audio stream metadata is unavailable or oversized.')
-            return result.stdout
-
-        try:
-            tracks = probe_audio_streams(self.ffprobe, self.info.path,
-                                         runner=bounded_probe)
-        except (ValueError, OSError, RuntimeError, TypeError,
-                subprocess.SubprocessError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Audio tracks unavailable', str(exc))
-            return
-        if not tracks:
-            self.status_lbl.setText('This movie has no verified embedded audio tracks.')
-            return
-        labels = []
-        for track in tracks:
-            language = track.get('language') or 'unknown language'
-            description = track.get('title') or track.get('channel_layout') or \
-                          '{} channels'.format(track.get('channels') or '?')
-            labels.append('Track {} · #{} · {} · {} · {}'.format(
-                track['audio_index'] + 1, track['stream_index'],
-                language, description, track.get('codec') or 'unknown codec'))
-        old = self.player.audio_route
-        initial = min(old.stream_index, len(labels) - 1)
-        selected, accepted = QtWidgets.QInputDialog.getItem(
-            self, 'Select Embedded Audio Track',
-            'Track choice applies to this Source. Maya Qt5 may audition only '
-            'the default track; managed export will verify the selected one:',
-            labels, initial, False)
-        if not accepted:
-            return
-        track = tracks[labels.index(selected)]
-        params = old.to_dict()
-        params.update(stream_index=track['audio_index'],
-                      sample_rate=track['sample_rate'],
-                      channels=track['channels'],
-                      channel_layout=track['channel_layout'])
-        if self._apply_audio_route(AudioRoute.from_dict(params)):
-            self.status_lbl.setText(
-                'Selected embedded audio track {} (container stream #{}). '
-                'Non-default Qt5 playback is backend-dependent; managed MP4 '
-                'export independently verifies the requested stream.'.format(
-                    track['audio_index'] + 1, track['stream_index']))
-
-    def _attach_external_audio(self):
-        if self.session_controller.current is None:
-            QtWidgets.QMessageBox.information(
-                self, 'Attach audio', 'Open media before attaching an audio file.')
-            return
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, 'Attach external audio', self._notes_directory(),
-            'Audio (*.wav *.aiff *.aif *.flac *.mp3 *.ogg *.m4a);;All Files (*)')
-        if not path:
-            return
-        resolved = self.source_resolver.resolve(path)
-        if resolved.kind != 'audio' or not resolved.exists:
-            QtWidgets.QMessageBox.warning(self, 'Attach audio',
-                                          'Please choose an existing audio file.')
-            return
-        old = self.player.audio_route
-        self._apply_audio_route(AudioRoute(
-            external_path=resolved.local_path, delay_ms=old.delay_ms))
-        self.status_lbl.setText('External audio: {}'.format(
-            os.path.basename(resolved.local_path)))
-
-    def _remove_external_audio(self):
-        if self.session_controller.current is None:
-            return
-        previous = self.player.audio_route
-        self._apply_audio_route(AudioRoute(delay_ms=previous.delay_ms))
-        self.status_lbl.setText('Using embedded media audio.')
-
-    def _set_audio_delay(self):
-        if self.session_controller.current is None:
-            return
-        before = self.player.audio_route
-        value, accepted = QtWidgets.QInputDialog.getInt(
-            self, 'Audio synchronization',
-            'Audio delay (ms; positive = sound later):',
-            before.delay_ms, -60000, 60000, 1)
-        if accepted:
-            params = before.to_dict()
-            params['delay_ms'] = value
-            self._apply_audio_route(AudioRoute.from_dict(params))
-            self.status_lbl.setText('Audio delay: {:+d} ms'.format(value))
-
-    def _show_audio_routing_diagnostics(self):
-        """Inspect effective backend/clock state without claiming device parity.
-
-        Read-only: opening support diagnostics never dirties a Source or
-        schedules a recovery snapshot, even while playback is active.
-        """
-        snapshot = self.player.diagnostics_snapshot()
-        telemetry = snapshot.get('audio_routing', {})
-        record_pcm = (self.player.record_audio_capabilities()
-                      if hasattr(self.player, 'record_audio_capabilities')
-                      else {'state': 'unavailable', 'reason':
-                            'No verified record-audio device backend'})
-        route = self.player.audio_route
-        source = self.session_controller.current
-        detail = {
-            'logical_source_id': source.id if source is not None else None,
-            'media_audio_probe': dict(self.info.audio) if self.info is not None else {},
-            'requested_route': route.to_dict(),
-            'effective_route': telemetry,
-            'record_pcm': record_pcm,
-            'transport': {'frame': self.player.current_frame,
-                          'fps_rational': list(self.info.frame_mapping().fps_rational)
-                          if self.info is not None else None,
-                          'playback_policy': self.player.playback_policy,
-                          'playing': self.player.playing,
-                          'speed': self.player.speed},
-            'limitations': [
-                'Qt5/Maya cannot select a non-default embedded soundtrack '
-                'or apply programmable channel matrices.',
-                'A/V drift is measured only while the separate audio clock '
-                'is active and stable. Hardware speaker latency is uncalibrated.',
-                'Verified v4 record WAV in the same durable image directory '
-                'is supported; live audible record PCM is opt-in and depends '
-                'on the local Qt output device and supported exact source plan.',
-                'A verified record PCM sample buffer is not proof that a '
-                'physical speaker played those samples with zero drift or '
-                'calibrated video latency. Unsupported offsets, effects and '
-                'retimes are refused.',
-            ],
-        }
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Audio Routing & Synchronization')
-        dialog.resize(650, 450)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        label = QtWidgets.QLabel(
-            'Requested routing versus effective playback. This is diagnostic '
-            'information, not proof of audible device routing or sample-accurate '
-            'speaker synchronization.')
-        label.setWordWrap(True)
-        layout.addWidget(label)
-        report = QtWidgets.QPlainTextEdit(dialog)
-        report.setObjectName('frameReviewerAudioRoutingReport')
-        report.setReadOnly(True)
-        report.setPlainText(json.dumps(detail, indent=2, sort_keys=True,
-                                       ensure_ascii=False, default=str))
-        layout.addWidget(report)
-        actions = QtWidgets.QHBoxLayout()
-        copy_btn = QtWidgets.QPushButton('Copy Report', dialog)
-        copy_btn.clicked.connect(
-            lambda: QtWidgets.QApplication.clipboard().setText(
-                report.toPlainText()))
-        close_btn = QtWidgets.QPushButton('Close', dialog)
-        close_btn.clicked.connect(dialog.accept)
-        actions.addStretch(1)
-        actions.addWidget(copy_btn)
-        actions.addWidget(close_btn)
-        layout.addLayout(actions)
-        dialog.exec_() if hasattr(dialog, 'exec_') else dialog.exec()
 
     def _toggle_audio_mute(self):
         self._set_muted(not self.player.muted)
@@ -5218,147 +3594,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 window.setGeometry(geometry)
                 self._pre_fullscreen_geometry = None
 
-    def _show_color_tool(self):
-        """Open (or raise) the non-destructive color-correction tool."""
-        if self.color_dialog is None:
-            self.color_dialog = ColorCorrectionDialog(self)
-            self.color_dialog.valuesChanged.connect(self._on_color_changed)
-        self.color_dialog.show()
-        self.color_dialog.raise_()
-        self.color_dialog.activateWindow()
-
-    def _show_scopes(self):
-        """Show asynchronous image scopes; never block the playback event loop."""
-        dialog = self.scopes_dialog
-        if dialog is None or getattr(dialog, '_closed', False):
-            try:
-                from ..viewer.scopes import ScopesDialog
-                dialog = ScopesDialog(self)
-            except (ImportError, RuntimeError, ValueError) as exc:
-                QtWidgets.QMessageBox.warning(self, 'Image scopes unavailable', str(exc))
-                return
-            self.scopes_dialog = dialog
-            dialog.stageChanged.connect(lambda *_: self._update_scopes())
-            dialog.memberChanged.connect(lambda *_: self._update_scopes())
-            dialog.domainChanged.connect(lambda *_: self._update_scopes())
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
-        self._update_scopes()
-
-    def _update_scopes(self, presented_frame=None):
-        """Scope the presented image in its actual selected pixel stage.
-
-        Source/Working use float FramePayload before SDR conversion, never an
-        8-bit QPixmap mislabeled HDR. Display uses the actual graded SDR image
-        visible in the viewer, so legacy preview and monitor fallbacks are
-        represented honestly. Requests are cancelled on stale/failed frames.
-        """
-        dialog = self.scopes_dialog
-        if dialog is None or not dialog.isVisible() or getattr(dialog, '_closed', False):
-            return
-        composition_source = getattr(self.player, '_source', None)
-        if callable(getattr(dialog, 'set_members', None)):
-            if (self._composition is not None and
-                    callable(getattr(composition_source, 'member_payload', None))):
-                visible = self._composition.visible_members
-                dialog.set_members([
-                    '{} · {}'.format(chr(ord('A') + index), member.name)
-                    for index, member in enumerate(visible)])
-            else:
-                dialog.set_members(())
-        pixmap = self.surface.frame_item.pixmap()
-        if pixmap.isNull():
-            dialog.cancel_pending()
-            return
-        stage = getattr(dialog, 'selected_stage', 'display')
-        member = getattr(dialog, 'selected_member', -1)
-        if member >= 0:
-            if stage == 'display':
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    'Individual Display scopes are not a rendered composite '
-                    'view. Select Source or Working (before shared grade), '
-                    'or select Composited output for actual SDR Display.')
-                return
-            native = composition_source.member_payload(self.player.current_frame,
-                                                       member)
-            if native is None:
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    'Member {} has no original precision sample for this '
-                    'presented frame (hole, decode error or SDR-only member).'
-                    .format(chr(ord('A') + member)))
-                return
-            if stage == 'source' and native.stage != 'source':
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    'Member {} is already a {} payload; its original Source '
-                    'samples are not reversible.'.format(chr(ord('A') + member),
-                                                       native.stage))
-                return
-            try:
-                local = None
-                if stage != native.stage:
-                    from dataclasses import replace
-                    from ..viewer.color import ColorPipelineState
-                    base = self._effective_color_state()
-                    member_color = composition_source.member_color_state(member, native)
-                    member_color = (member_color.to_dict()
-                                    if hasattr(member_color, 'to_dict') else
-                                    dict(member_color or {}))
-                    data = base.to_dict()
-                    for key in ('input_space', 'config', 'ocio_context',
-                                'bypass_input'):
-                        if key in member_color:
-                            data[key] = member_color[key]
-                    local = replace(ColorPipelineState.from_dict(data),
-                                    bypass_grade=True)
-                dialog.submit_frame(native, stage=stage, color_state=local)
-            except (RuntimeError, TypeError, ValueError, ImportError) as exc:
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    'Member {} precision scopes unavailable: {}'.format(
-                        chr(ord('A') + member), exc))
-            return
-        if stage in ('source', 'working'):
-            payload = getattr(self.surface, '_precision_payload', None)
-            if payload is None:
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    '{} scopes unavailable: presented frame has no native '
-                    'precision samples (8-bit/display or decoder fallback).'.format(
-                        stage.title()))
-                return
-            if payload.stage == 'working' and stage == 'source':
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    'Source scopes unavailable: this composition is already '
-                    'in shared working light. Choose Working for precision '
-                    'or Display for actual SDR output.')
-                return
-            try:
-                dialog.submit_frame(
-                    payload, stage=stage, color_state=(
-                        getattr(self.surface, '_color_pipeline_state', None)
-                        if payload.stage != stage else None))
-            except (RuntimeError, TypeError, ValueError) as exc:
-                dialog.cancel_pending()
-                dialog.status_label.setText(
-                    '{} scopes unavailable: {}'.format(stage.title(), exc))
-            return
-        source = self.session_controller.current
-        source_id = source.id if source is not None else ''
-        source_frame = (self.player.current_frame if presented_frame is None
-                        else int(presented_frame))
-        if self.info is not None and self._composition is None:
-            source_frame = self.info.frame_mapping().display_to_source(source_frame)
-        dialog.submit_frame(pixmap, source_id=source_id, source_frame=source_frame)
-
-    def _on_color_changed(self, params, enabled):
-        self.surface.set_color_correction(params if enabled else None)
-        self._update_scopes()
-
     def _show_playlist(self):
         """Reveal the Playlist tool in the Properties sidebar."""
         if self.playlist_panel is not None and self.info is not None:
@@ -5374,33 +3609,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._show_playlist()
 
     def _composition_source_ids(self, paths, mode):
-        if mode == composition_mod.SEQUENCE:
-            # A saved EDL/OTIO may deliberately repeat one logical Source in
-            # multiple editorial occurrences. Generic playlist path matching
-            # consumes identities once and otherwise returns an untrusted path
-            # as the second ID; that silently loses the imported record edit.
-            # Accept repeated IDs ONLY when each occurrence is independently
-            # bound to its exact saved Source and resolved media path.
-            saved = self.session_controller.session.view.get(
-                'interchange_composition')
-            if isinstance(saved, dict):
-                try:
-                    candidate = composition_mod.Composition.from_dict(saved)
-                    if (candidate.mode == composition_mod.SEQUENCE and
-                            len(candidate.members) == len(paths)):
-                        ids = [member.source_id for member in candidate.members]
-                        if all(
-                                (self.session_controller.session.source(sid)
-                                 is not None) and
-                                os.path.normcase(os.path.normpath(
-                                    self.session_controller.resolved_path(
-                                        self.session_controller.session.source(sid))
-                                    or '')) ==
-                                os.path.normcase(os.path.normpath(path))
-                                for sid, path in zip(ids, paths)):
-                            return ids
-                except (TypeError, ValueError, KeyError, OSError):
-                    pass  # Never trust stale/imported IDs over actual media.
         from .comparison_identity import resolve_comparison_ids
         return resolve_comparison_ids(
             paths, mode, self.playlist_panel, self.session_controller)
@@ -5409,71 +3617,38 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """Apply the playlist's composition live (no Compose button).
 
         ``paths`` are the effective clips (the selection, or all when nothing is
-        selected). One clip plays normally; two or more compose per ``mode``:
-        Sequence concatenates image sequences into one continuous timeline;
-        Grid and Difference/Inverted render through the software compositor.
+        selected). One clip plays normally; two or more compose per ``mode``.
+        A sequence always spans the full ordered playlist.
         """
         if self._applying_composition:
             return
         mode = composition_mod.validate_mode(mode)
         if (mode == composition_mod.SEQUENCE and self.playlist_panel is not None
                 and self.playlist_panel.paths()):
-            # A selected row means 'inspect/compare this source' in other modes;
-            # a sequence ALWAYS spans the full ordered playlist. Reordering
-            # updates Session.sources and immediately reconstructs its segments.
             paths = self.playlist_panel.paths()
         paths = [p for p in (paths or []) if p]
         if not paths:
             return
-        # Playlist rows have stable identities, even when an imported EDL
-        # refers to the same movie more than once with different edit trims.
-        # A path lookup alone would collapse every occurrence onto edit one.
         member_ids = self._composition_source_ids(paths, mode)
-        if (self._composition is not None and
-                [member.source_id for member in self._composition.members] == member_ids and
-                mode != composition_mod.SEQUENCE and
-                self._composition.mode != composition_mod.SEQUENCE):
-            # Switching comparison modes only changes the compositor. Keep the
-            # current frame, cached member frames and decoder processes warm.
-            parameters = self.playlist_panel.comparison_parameters()
-            self._composition.mode = mode
-            self._composition.parameters.update(parameters)
-            active = getattr(self.player, '_source', None)
-            if active is not None and hasattr(active, 'set_comparison'):
-                # Re-presentation at the SAME frame may have different visible
-                # source contributors; discard the prior image receipt now.
-                self._comparison_presented_receipt = None
-                if (mode in (composition_mod.A_B, composition_mod.FLICKER) and
-                        callable(getattr(active, 'enable_integrity_proof', None))):
-                    # Warm Blend/Grid → selected-source switches cannot certify
-                    # their old SHA-less native cache by changing a mode flag.
-                    # Explicitly invalidate and re-decode with stable original
-                    # file proof before any managed selected-plate export.
-                    active.enable_integrity_proof()
-                active.set_comparison(mode, **parameters)
-                self._align_comparison_view_geometry(active, mode)
-                self.player.seek(self.player.current_frame)
-                self.session_controller.set_view(comparison_mode=mode)
-                self._schedule_scene_state_save()
-                return
+        cache = self.player.cache
+        if (self._composition is not None and isinstance(cache, CompositeCache) and
+                [member.source_id for member in self._composition.members] == member_ids
+                and cache.can_switch(mode)):
+            # Switching comparison modes keeps member decoders and caches warm.
+            cache.set_kind(mode, self.playlist_panel.comparison_parameters())
+            self.player.seek(self.player.current_frame)
+            self.session_controller.set_view(comparison_mode=mode)
+            self._schedule_scene_state_save()
+            return
         self._capture_current_review()
         self._applying_composition = True
         try:
-            if (len(paths) == 1 and not
-                    (mode == composition_mod.SEQUENCE and
-                     self.session_controller.session.view.get(
-                         'interchange_composition'))):
+            if len(paths) == 1:
                 self._compose_single(paths[0])
-            elif mode == composition_mod.SEQUENCE:
-                self._compose_sequence(paths)
             else:
-                self._compose_multi(paths, mode)
+                self._compose(paths, mode)
         finally:
             self._applying_composition = False
-            # Record audio intent is strictly scoped to SEQUENCE composition;
-            # a direct Source/review mode change must clear the opt-in instead
-            # of silently inheriting a different edit's soundtrack.
-            self._sync_export_audio_controls()
 
     def _probe_all(self, paths, mode=None):
         infos = []
@@ -5492,9 +3667,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                             source.timing['declared_frames'])
                     policy = (source.review or {}).get('missing_frame_policy', 'skip')
                     info = info.with_missing_policy(policy)
-                # These immutable MediaInfo.with_* constructors produce new
-                # probes. Bind the logical identity LAST so a sparse policy
-                # cannot silently return the first duplicate-path Source.
                 if source is not None:
                     info.source_id = source.id
                 infos.append(info)
@@ -5503,27 +3675,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     os.path.basename(path), exc))
                 return None
         return infos
-
-    def _comparison_color_states(self, infos):
-        """One source's input interpretation must not bleed into another.
-
-        Working/display grade is shared across the comparison, but the
-        input-space/OCIO source profile remains attached to each logical Source.
-        """
-        profiles = {}
-        for index, info in enumerate(infos):
-            associated = self.session_controller.session.source(
-                getattr(info, 'source_id', None))
-            if associated is None:
-                associated = self.session_controller.source_for_path(info.path)
-            data = self._effective_color_state(associated).to_dict()
-            if associated is None:
-                data['input_space'] = ('linear' if info.path.lower().endswith('.exr')
-                                       else 'sRGB')
-            profiles[index] = data
-            if associated is not None:
-                profiles[associated.id] = data
-        return profiles
 
     def _compose_single(self, path):
         """Play one clip normally (no composition)."""
@@ -5544,990 +3695,68 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if info:
             self._load(info[0])
 
-    def _record_v4_picture_preview_ids(self, infos, composition, rate):
-        """Opt into exact v4 picture preview only for bounded proven EXR cuts.
-
-        A legacy SEQUENCE may have overlapping events, mixed movie decoders,
-        unstated alpha association or different native image fields. Those
-        still use the established preview; they must not inherit a claim of
-        parity with managed v4 Working/Display export. Source IDs and edit
-        occurrence IDs are deliberately different even for repeated plates.
-        No Session state changes or decoded pixels are produced by this probe.
-        """
-        from fractions import Fraction
-        from ..media import exr
-        from ..viewer.color import MAX_PREVIEW_PIXELS
-        if (not composition.record_timeline or
-                not 2 <= len(composition.members) <= 8 or
-                not 1 <= composition.total_frames() <= 120 or
-                not infos):
-            return None
-        first_size = (infos[0].width, infos[0].height)
-        if first_size[0] <= 0 or first_size[1] <= 0 or (
-                first_size[0] * first_size[1] > MAX_PREVIEW_PIXELS):
-            # An intentionally downsampled Qt preview is not an exact native
-            # pixel parity receipt. Large plates retain legacy rendering.
-            return None
-        source_ids = [getattr(info, 'source_id', None) for info in infos]
-        occurrence_ids = [item.source_id for item in composition.members]
-        if (any(not isinstance(item, str) or not item for item in source_ids) or
-                (source_ids != occurrence_ids and
-                 source_ids != list(dict.fromkeys(occurrence_ids)))):
-            return None
-        for info in infos:
-            source = self.session_controller.session.source(info.source_id)
-            native_rate = (Fraction(*info.fps_rational)
-                           if info.fps_rational else
-                           Fraction(str(info.fps)).limit_denominator(1001000))
-            if (source is None or not info.is_sequence or
-                    not exr.is_exr(info.path) or
-                    self._unsafe_exr_delivery(info) or
-                    (info.width, info.height) != first_size or
-                    abs(float(info.pixel_aspect_ratio) - 1.0) > 1e-6 or
-                    not isinstance(source.color, dict) or
-                    source.color.get('alpha_mode') not in (
-                        'opaque', 'straight', 'premultiplied') or
-                    any(not exr.is_exr(path) for path in info.sequence_files) or
-                    native_rate != rate):
-                return None
-        seen_end = -1
-        for index, member in enumerate(composition.members):
-            if (type(member.session_offset) is not int or
-                    member.session_offset <= seen_end or
-                    member.session_offset < 0 or
-                    member.frame_count < 1 or
-                    member.rate is not None and Fraction(member.rate) != 1):
-                return None
-            seen_end = member.session_offset + member.frame_count - 1
-            if seen_end >= 120:
-                return None
-            reference = source_ids[index] if source_ids == occurrence_ids else member.source_id
-            if reference != member.source_id:
-                return None
-        return tuple('record-edit-{:03d}-{}'.format(
-            index, member.source_id)
-            for index, member in enumerate(composition.members))
-
     def _compose_sequence(self, paths):
-        infos = self._probe_all(paths, composition_mod.SEQUENCE)
-        if infos is None:
-            return
-        member_ids = self._composition_source_ids(paths, composition_mod.SEQUENCE)
-        serialized = self.session_controller.session.view.get('interchange_composition')
-        imported = None
-        alignment_issues = []
-        if serialized:
-            try:
-                candidate = composition_mod.Composition.from_dict(serialized)
-                if ([member.source_id for member in candidate.members] == member_ids
-                        and candidate.mode == composition_mod.SEQUENCE):
-                    from ..media.time_alignment import align_composition
-                    imported, alignment_issues = align_composition(
-                        self.session_controller.session, candidate, infos)
-            except (ValueError, TypeError, KeyError):
-                imported = None
-        members = [composition_mod.CompositionMember(
-            id, i.frame_count, os.path.basename(path))
-            for id, path, i in zip(member_ids, paths, infos)]
-        self._composition = imported or composition_mod.Composition(
-            composition_mod.SEQUENCE, members)
-        if len(infos) > 1 or imported is not None:
-            from ..playback.composite_source import CompositeSource
-            from fractions import Fraction
-            first = infos[0]
-            session_fps = (self.session_controller.session.metadata.get('interchange', {})
-                           .get('fps_rational') or first.fps_rational or first.fps)
-            session_fps_fraction = CompositeSource._fps_fraction(session_fps)
-            record_preview_ids = self._record_v4_picture_preview_ids(
-                infos, self._composition, session_fps_fraction)
-            source = CompositeSource(
-                infos, composition_mod.SEQUENCE, self,
-                self.player.cache_policy, self.ffmpeg,
-                composition=self._composition, session_fps=session_fps,
-                record_preview_v4=record_preview_ids is not None,
-                record_occurrence_ids=record_preview_ids,
-                integrity_proof=record_preview_ids is not None)
-            if hasattr(source, 'set_source_color_states'):
-                source.set_source_color_states(self._comparison_color_states(infos))
-            # Comparison decoder and primary surface share one display
-            # interpretation; the composite itself stays working-linear.
-            source.set_color_state(self._effective_color_state(
-                self.session_controller.session.source(
-                    self._composition.members[0].source_id)))
-            total = source.frame_count
-            placeholder = ffmpegtools.MediaInfo(
-                first.path, first.width, first.height, first.fps, total,
-                sequence_files=first.sequence_files,
-                sequence_source_frames=first.sequence_source_frames,
-                frame_numbers=list(range(total)),
-                fps_rational=(session_fps_fraction.numerator,
-                              session_fps_fraction.denominator))
-            # This method is also a public internal entry point used by
-            # playlist restores/tests, not only through _on_composition_changed.
-            # Preserve the explicitly constructed multi-source identity while
-            # _load initializes its placeholder; direct artist single-source
-            # _load_path still clears a stale composition unconditionally.
-            previous_build = self._applying_composition
-            self._applying_composition = True
-            try:
-                self._load(placeholder)
-            finally:
-                self._applying_composition = previous_build
-            self.player.load_frames_source(
-                source, float(source._session_fps), source.frame_count,
-                first.width, first.height)
-            self._apply_view_geometry(first)
-            self.timeline.set_segments(
-                [seg.to_tuple() for seg in self._composition.segments()])
-        elif infos:
-            self._load(infos[0])
-            self.timeline.clear_segments()
-        self.status_lbl.setText(
-            'Sequence: {} clips concatenated ({} frames). Up/Down jump to '
-            'the next/previous clip.'.format(len(members),
-                                             self.player.frame_count))
-        if alignment_issues:
-            self.status_lbl.setText('Sequence loaded with {} media timecode '
-                                    'alignment warnings.'.format(len(alignment_issues)))
-            self.status_lbl.setToolTip('\n'.join(alignment_issues))
+        self._compose(paths, composition_mod.SEQUENCE)
 
     def _compose_multi(self, paths, mode):
-        """Grid/difference through the software multi-source compositor."""
+        self._compose(paths, mode)
+
+    def _compose(self, paths, mode):
+        """Play several clips as one timeline (Sequence) or compared (others)."""
         infos = self._probe_all(paths, mode)
-        if infos is None:
+        if not infos:
             return
         member_ids = self._composition_source_ids(paths, mode)
         members = [composition_mod.CompositionMember(
-            source_id, i.frame_count, os.path.basename(p))
-            for source_id, p, i in zip(member_ids, paths, infos)]
+            source_id, info.frame_count, os.path.basename(path))
+            for source_id, path, info in zip(member_ids, paths, infos)]
         self._composition = composition_mod.Composition(mode, members)
-
-        from ..playback.composite_source import CompositeSource
-        from fractions import Fraction
-        total = max(i.frame_count for i in infos)
+        parameters = (self.playlist_panel.comparison_parameters()
+                      if self.playlist_panel is not None else {})
+        self._composition.parameters.update(parameters)
         first = infos[0]
-        session_rate = (Fraction(*first.fps_rational)
-                        if first.fps_rational else
-                        Fraction(str(first.fps)).limit_denominator(1001000))
-        # Build the window UI/state with a placeholder, then drive the player
-        # from the composite source so grid/difference actually render.
+        fps = float(first.fps)
+        settings = self.player.cache_policy
+        source = CompositeCache(
+            self.ffmpeg, infos, self._composition, fps, first.width, first.height,
+            parameters=parameters, budget_mb=settings.cache_mb,
+            decode_width=settings.decode_width, mode=settings.cache_mode,
+            files_for=display_files)
+        total = source.frame_count
+        # The window builds its per-clip UI state from a placeholder; the
+        # player is then driven by the composite source.
         placeholder = ffmpegtools.MediaInfo(
-            first.path, first.width, first.height, float(session_rate), total,
+            first.path, first.width, first.height, fps, total,
             sequence_files=first.sequence_files,
-            sequence_source_frames=first.sequence_source_frames,
-            frame_numbers=list(range(total)),
-            fps_rational=(session_rate.numerator, session_rate.denominator))
+            frame_numbers=list(range(total)))
         previous_build = self._applying_composition
         self._applying_composition = True
         try:
             self._load(placeholder)
         finally:
             self._applying_composition = previous_build
-        source = CompositeSource(
-            infos, mode, self, self.player.cache_policy, self.ffmpeg,
-            composition=self._composition,
-            parameters=self.playlist_panel.comparison_parameters(),
-            session_fps=session_rate,
-            # Artist-approved managed selected-source delivery must never
-            # freeze newly replaced on-disk EXR bytes as though they were the
-            # already reviewed cached native plate. Normal Sequence playback
-            # retains its original no-hash performance contract.
-            integrity_proof=(mode in (composition_mod.A_B,
-                                      composition_mod.FLICKER)))
-        if hasattr(source, 'set_source_color_states'):
-            source.set_source_color_states(self._comparison_color_states(infos))
-        source.set_color_state(self._effective_color_state(
-            self.session_controller.session.source(
-                self._composition.members[0].source_id)))
-        self.player.load_frames_source(source, float(session_rate), source.frame_count,
-                                       first.width, first.height)
-        # All comparisons share the first Source's native coordinate system.
-        # Only a mixed-PAR GRID substitutes square canvas geometry. Keep the
-        # Session-owned view rotation, including after warm mode switching.
+        self.player.load_frames_source(source, fps, total, first.width,
+                                       first.height, info=placeholder)
+        self.player.set_loop_mode(self._current_loop_mode())
         self._apply_view_geometry(first)
-        self._align_comparison_view_geometry(source, mode)
-        self.timeline.clear_segments()
-        label = {composition_mod.GRID: 'Grid',
-                 composition_mod.DIFFERENCE: 'Difference',
-                 composition_mod.INVERTED_DIFFERENCE:
-                     'Inverted difference'}.get(mode, mode)
-        self.status_lbl.setText('{}: compositing {} clips ({} frames).'.format(
-            label, len(infos), total))
-
-    def _concatenated_info(self, paths, infos):
-        """One synthetic MediaInfo whose frames are every clip's, back to back.
-
-        Used for sequence composition of image-sequence clips: the existing
-        SequenceSource then plays the whole playlist continuously. FPS and
-        display size come from the first clip (mixed-rate clips play at the
-        first clip's rate).
-        """
-        files = []
-        for info in infos:
-            files.extend(info.sequence_files)
-        first = infos[0]
-        total = len(files)
-        return ffmpegtools.MediaInfo(
-            first.path, first.width, first.height, first.fps, total,
-            sequence_files=files, frame_numbers=list(range(total)))
+        if mode == composition_mod.SEQUENCE:
+            self.timeline.set_segments(
+                [seg.to_tuple() for seg in self._composition.segments()])
+            self.status_lbl.setText(
+                'Sequence: {} clips concatenated ({} frames). Up/Down jump to '
+                'the next/previous clip.'.format(len(members), total))
+        else:
+            self.timeline.clear_segments()
+            label = {composition_mod.GRID: 'Grid',
+                     composition_mod.DIFFERENCE: 'Difference',
+                     composition_mod.INVERTED_DIFFERENCE:
+                         'Inverted difference'}.get(mode, mode)
+            self.status_lbl.setText('{}: compositing {} clips ({} frames).'.format(
+                label, len(infos), total))
 
     def _clear_composition(self):
         self._composition = None
         self.timeline.clear_segments()
-        self._sync_export_audio_controls()
-
-    def _sync_export_audio_controls(self):
-        """Audio choice is delivery intent, never an autosaved review edit."""
-        enabled = (self.info is not None and not self.info.is_sequence and
-                   self._composition is None and
-                   self.export_color_stage.currentData() == 'display')
-        self.export_preserve_audio_cb.setEnabled(bool(enabled))
-        if not enabled:
-            self.export_preserve_audio_cb.setChecked(False)
-        record = (self._composition is not None and
-                  self._composition.mode == composition_mod.SEQUENCE and
-                  self.info is not None and
-                  self.export_color_stage.currentData() in ('working', 'display'))
-        self.export_record_audio_cb.setEnabled(bool(record))
-        if not record:
-            self.export_record_audio_cb.setChecked(False)
-            self._record_audio_override_key = None
-            self._record_audio_overrides = {}
-        self.record_audio_routes_btn.setEnabled(
-            bool(record and self.export_record_audio_cb.isChecked()))
-        self.record_audio_overlay_btn.setEnabled(
-            bool(record and self.export_record_audio_cb.isChecked()))
-        self.record_audio_layers_btn.setEnabled(
-            bool(record and self.export_record_audio_cb.isChecked()))
-        self.record_audio_preview_btn.setEnabled(
-            bool(record and self.export_record_audio_cb.isChecked()))
-        self.record_audio_audition_btn.setEnabled(
-            bool(record and self.export_record_audio_cb.isChecked()))
-        allow_mov = (bool(record) and self.export_record_audio_cb.isChecked() and
-                     self.export_color_stage.currentData() == 'display')
-        self.export_record_av_cb.setEnabled(allow_mov)
-        if not allow_mov:
-            self.export_record_av_cb.setChecked(False)
-        self.export_record_rgba16_cb.setEnabled(allow_mov)
-        if not allow_mov:
-            self.export_record_rgba16_cb.setChecked(False)
-        if (getattr(self, '_record_waveform_edit_key', None) is not None and
-                (not record or not self.export_record_audio_cb.isChecked() or
-                 self._record_waveform_edit_key != self._record_audio_edit_key())):
-            self._invalidate_record_waveform()
-
-    def _record_audio_edit_key(self):
-        """Bind ephemeral audio choices to EXACT edit occurrences, not paths."""
-        comp = self._composition
-        if comp is None or comp.mode != composition_mod.SEQUENCE:
-            return None
-        return tuple((m.source_id, m.name, m.source_in, m.frame_count,
-                      m.session_offset, m.trim_in, m.trim_out, str(m.rate),
-                      m.hold) for m in comp.visible_members)
-
-    def _saved_record_audio_routes(self):
-        """Read only matching, typed Session intent; never trust it as proof."""
-        from .record_audio_intent import restore_intent
-        saved = self.session_controller.session.view.get('record_audio_intent')
-        if saved is None:
-            return {}
-        return restore_intent(self._composition, saved)
-
-    def _choose_record_audio_routes(self):
-        """Explicit per-occurrence output sound choices, without Session edits.
-
-        Audio is still frozen/probed and independently verified at export.
-        This is not a claim of real-time multi-clip speaker synchronization.
-        """
-        if not (self.export_record_audio_cb.isEnabled() and
-                self.export_record_audio_cb.isChecked() and
-                self._record_audio_edit_key() is not None):
-            return
-        from ..playback.audio_routing import probe_audio_streams
-        comp = self._composition
-        fingerprint = self._record_audio_edit_key()
-        saved_compatible = True
-        try:
-            saved = self._saved_record_audio_routes()
-        except ValueError as exc:
-            QtWidgets.QMessageBox.warning(self, 'Record audio routes',
-                                          'Saved edit soundtrack choices cannot '
-                                          'be applied to these edits: {}. Select '
-                                          'new routes and clear or replace the '
-                                          'stale saved intent.'.format(exc))
-            saved = {}
-            saved_compatible = False
-        previous = (self._record_audio_overrides
-                    if fingerprint == self._record_audio_override_key else saved)
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Record audio by edit occurrence')
-        dialog.setMinimumWidth(720)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        description = QtWidgets.QLabel(
-            'Each occurrence has an independent soundtrack. These choices '
-            'never change Source audio or speaker playback. You may explicitly '
-            'remember them as editorial Session intent below. External sound must be '
-            'zero-origin 48 kHz stereo PCM WAV, aligned to the source frame '
-            'clock; every file and output sample is independently checked.')
-        description.setWordWrap(True)
-        layout.addWidget(description)
-        rows = QtWidgets.QFormLayout()
-        editors = []
-
-        def pick_path(edit):
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                dialog, 'Select independently verified PCM WAV',
-                os.path.dirname(edit.text()) if edit.text() else '',
-                'PCM WAV (*.wav)')
-            if path:
-                edit.setText(path)
-
-        try:
-            for index, member in enumerate(comp.visible_members):
-                source = self.session_controller.session.source(member.source_id)
-                if source is None:
-                    raise ValueError('Record occurrence has a missing Source.')
-                media_path = self.session_controller.resolved_path(source)
-                info = ffmpegtools.probe(self.ffprobe, QtGui.QImageReader, media_path)
-                selected = previous.get(index, {})
-                combo = QtWidgets.QComboBox(dialog)
-                combo.addItem('Use current Source audio route', 'source')
-                if info.is_sequence:
-                    combo.addItem('Explicit silence (image edit)', 'silence')
-                else:
-                    for track in probe_audio_streams(self.ffprobe, media_path)[:4]:
-                        ordinal = track['audio_index']
-                        combo.addItem('Embedded audio track {} (stream #{})'.format(
-                            ordinal, track['stream_index']), 'embedded:{}'.format(ordinal))
-                combo.addItem('External verified PCM WAV…', 'external')
-                if selected.get('kind') == 'external':
-                    initial = 'external'
-                elif selected.get('kind') == 'embedded':
-                    initial = 'embedded:{}'.format(selected.get('stream_index'))
-                elif selected.get('kind') == 'silence':
-                    initial = 'silence'
-                else:
-                    initial = 'source'
-                found = combo.findData(initial)
-                if found >= 0:
-                    combo.setCurrentIndex(found)
-                edit = QtWidgets.QLineEdit(dialog)
-                edit.setPlaceholderText('Absolute path to zero-origin PCM WAV')
-                edit.setText(selected.get('external_path', ''))
-                browse = QtWidgets.QPushButton('Browse…', dialog)
-                browse.clicked.connect(lambda checked=False, e=edit: pick_path(e))
-                combo.currentIndexChanged.connect(
-                    lambda unused=None, c=combo, e=edit, b=browse:
-                    (e.setEnabled(c.currentData() == 'external'),
-                     b.setEnabled(c.currentData() == 'external')))
-                edit.setEnabled(combo.currentData() == 'external')
-                browse.setEnabled(combo.currentData() == 'external')
-                line = QtWidgets.QWidget(dialog)
-                line_layout = QtWidgets.QHBoxLayout(line)
-                line_layout.setContentsMargins(0, 0, 0, 0)
-                line_layout.addWidget(combo, 2)
-                line_layout.addWidget(edit, 2)
-                line_layout.addWidget(browse)
-                rows.addRow('Edit {} · {} · record {}–{}'.format(
-                    index + 1, source.name, member.session_offset,
-                    member.session_offset + member.frame_count - 1), line)
-                editors.append((combo, edit))
-        except (OSError, ValueError, RuntimeError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Record audio routes', str(exc))
-            dialog.deleteLater()
-            return
-        layout.addLayout(rows)
-        remember = QtWidgets.QCheckBox(
-            'Remember these per-edit sound choices in the review Session', dialog)
-        remember.setToolTip(
-            'An explicit editorial document change: marks the Session dirty '
-            'and allows Save/Save As and bounded recovery. Unchecked removes '
-            'previously remembered audio choices; otherwise export-only choices '
-            'never autosave.')
-        remember.setChecked(
-            saved_compatible and
-            self.session_controller.session.view.get('record_audio_intent') is not None)
-        layout.addWidget(remember)
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
-            parent=dialog)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        accepted = (dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_())
-        if accepted == QtWidgets.QDialog.Accepted:
-            overrides = {}
-            for index, (combo, edit) in enumerate(editors):
-                choice = str(combo.currentData())
-                if choice == 'external':
-                    overrides[index] = {'kind': 'external',
-                                        'external_path': edit.text().strip(),
-                                        'stream_index': 0}
-                elif choice == 'silence':
-                    overrides[index] = {'kind': 'silence'}
-                elif choice.startswith('embedded:'):
-                    overrides[index] = {'kind': 'embedded',
-                                        'stream_index': int(choice.split(':')[1])}
-            if remember.isChecked():
-                from .record_audio_intent import freeze_intent
-                try:
-                    saved_intent = freeze_intent(comp, overrides)
-                except ValueError as exc:
-                    QtWidgets.QMessageBox.warning(self, 'Record audio intent',
-                                                  str(exc))
-                    dialog.deleteLater()
-                    return
-            else:
-                saved_intent = None
-            before_intent = self.session_controller.session.view.get(
-                'record_audio_intent')
-            if before_intent != saved_intent:
-                # Only explicitly remembered/cleared editorial intent is a
-                # Session mutation. Merely previewing or exporting never is.
-                self.session_controller.set_view(record_audio_intent=saved_intent)
-                self._schedule_scene_state_save()
-            self._record_audio_override_key = fingerprint
-            self._record_audio_overrides = overrides
-            self._invalidate_record_waveform()
-        dialog.deleteLater()
-
-    def _choose_record_audio_overlay(self):
-        """Explicit editorial audio-only event; never infer overlap from reels.
-
-        Only one separately proven zero-origin 48 kHz PCM source is supported.
-        It can overlap the selected edit sound at exact record frames; gains
-        0/0.5/1 have a declared integer mixing rule, never Qt device DSP.
-        """
-        if (not self.record_audio_overlay_btn.isEnabled() or
-                self._composition is None or
-                self._composition.mode != composition_mod.SEQUENCE):
-            return
-        from .record_audio_overlay_intent import (
-            freeze_overlay_intent, restore_overlay_intent)
-        key = self._record_audio_edit_key()
-        persisted = self.session_controller.session.view.get(
-            'record_audio_overlay_intent')
-        compatible = True
-        try:
-            saved = restore_overlay_intent(self._composition, persisted)
-        except ValueError as exc:
-            compatible = False
-            saved = None
-            QtWidgets.QMessageBox.warning(self, 'Audio-only record event',
-                'Previously saved music-bed intent is incompatible with '
-                'these cuts: {}. Select new timing and explicitly replace '
-                'or clear the stale saved event.'.format(exc))
-        choice = (self._record_overlay_choice
-                  if self._record_overlay_key == key else saved)
-        if isinstance(choice, list):
-            # Never silently drop a second or third authored event by opening
-            # the legacy one-event dialog; use the explicit ordered editor.
-            self._choose_record_audio_layers()
-            return
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('One verified audio-only record event')
-        dialog.setMinimumWidth(600)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        summary = QtWidgets.QLabel(
-            'One external canonical zero-origin 48 kHz stereo PCM WAV can '
-            'overlap the already selected edit audio, using the 24000/1001 '
-            'record clock. An authored video gap becomes audible ONLY where '
-            'this explicitly chosen event is present. No crossfade, retime, '
-            'unverified delay, automation curve or extra audio output clock.')
-        summary.setWordWrap(True)
-        layout.addWidget(summary)
-        active = QtWidgets.QCheckBox('Include one audio-only event', dialog)
-        active.setChecked(choice is not None)
-        layout.addWidget(active)
-        form = QtWidgets.QFormLayout()
-        path_edit = QtWidgets.QLineEdit(dialog)
-        path_edit.setText((choice or {}).get('external_path', ''))
-        path_edit.setPlaceholderText('Canonical absolute .wav file')
-        browse = QtWidgets.QPushButton('Browse…', dialog)
-        def browse_external():
-            path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                dialog, 'Choose verified external 48k stereo PCM',
-                os.path.dirname(path_edit.text()) if path_edit.text() else '',
-                'PCM WAV (*.wav)')
-            if path:
-                path_edit.setText(path)
-        browse.clicked.connect(browse_external)
-        path_row = QtWidgets.QHBoxLayout()
-        path_row.addWidget(path_edit, 1)
-        path_row.addWidget(browse)
-        form.addRow('Original audio file', path_row)
-        start = QtWidgets.QSpinBox(dialog)
-        start.setRange(0, 119)
-        start.setValue((choice or {}).get('record_start_frame', 0))
-        form.addRow('First record frame', start)
-        original = QtWidgets.QSpinBox(dialog)
-        original.setRange(0, 119)
-        original.setValue((choice or {}).get('source_in_frame', 0))
-        form.addRow('Original audio-in frame', original)
-        duration = QtWidgets.QSpinBox(dialog)
-        duration.setRange(1, 120)
-        duration.setValue((choice or {}).get('duration_frames',
-                                            self._composition.total_frames()))
-        form.addRow('Length in record frames', duration)
-        gain = QtWidgets.QComboBox(dialog)
-        for numerator, name in ((2, '1.0 · Unity'),
-                                (1, '0.5 · Half gain'),
-                                (0, '0.0 · Muted event')):
-            gain.addItem(name, numerator)
-        gain.setCurrentIndex(max(0, gain.findData(
-            (choice or {}).get('gain_num', 2))))
-        form.addRow('Exact constant PCM gain', gain)
-        layout.addLayout(form)
-        for widget in (path_edit, browse, start, original, duration, gain):
-            active.toggled.connect(widget.setEnabled)
-            widget.setEnabled(active.isChecked())
-        remember = QtWidgets.QCheckBox(
-            'Remember this audio-only record event in the review Session', dialog)
-        remember.setChecked(compatible and persisted is not None)
-        layout.addWidget(remember)
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
-            parent=dialog)
-        buttons.accepted.connect(dialog.accept)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        accepted = (dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_())
-        if accepted == QtWidgets.QDialog.Accepted:
-            next_choice = (dict(
-                external_path=path_edit.text().strip(),
-                record_start_frame=start.value(),
-                source_in_frame=original.value(),
-                duration_frames=duration.value(),
-                gain_num=gain.currentData(), gain_den=2)
-                if active.isChecked() else None)
-            try:
-                verified_intent = freeze_overlay_intent(
-                    self._composition, next_choice)
-            except ValueError as exc:
-                QtWidgets.QMessageBox.warning(dialog, 'Audio-only record event',
-                                              str(exc))
-                dialog.deleteLater()
-                return
-            next_saved = verified_intent if remember.isChecked() and next_choice else None
-            if persisted != next_saved:
-                self.session_controller.set_view(
-                    record_audio_overlay_intent=next_saved)
-                self._schedule_scene_state_save()
-            self._record_overlay_key = key
-            self._record_overlay_choice = next_choice
-            self._invalidate_record_waveform()
-        dialog.deleteLater()
-
-    def _choose_record_audio_layers(self):
-        """Edit an ordered, bounded set of independently authored PCM-only cuts.
-
-        This editor owns *intent*, not source PCM/PTS evidence. Each selected
-        file is independently frozen and rechecked in the shared v4 queue.
-        Authoring order is part of the exact saturated-mix semantics.
-        """
-        if (not self.record_audio_layers_btn.isEnabled() or
-                self._composition is None or
-                self._composition.mode != composition_mod.SEQUENCE):
-            return
-        from .record_audio_overlay_intent import (
-            freeze_overlay_intent, restore_overlay_intent)
-        key = self._record_audio_edit_key()
-        persisted = self.session_controller.session.view.get(
-            'record_audio_overlay_intent')
-        compatible = True
-        try:
-            saved = restore_overlay_intent(self._composition, persisted)
-        except (ValueError, TypeError, KeyError) as exc:
-            compatible = False
-            saved = None
-            QtWidgets.QMessageBox.warning(
-                self, 'Ordered record PCM layers',
-                'Saved audio-only events no longer match these exact edits: '
-                '{}. Explicitly replace or clear the stale Session intent.'.format(exc))
-        choice = (self._record_overlay_choice
-                  if self._record_overlay_key == key else saved)
-        layers = ([dict(event) for event in choice] if isinstance(choice, list)
-                  else [dict(choice)] if isinstance(choice, dict) else [])
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Ordered verified audio-only record layers (max 3)')
-        dialog.setMinimumWidth(820)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        explanation = QtWidgets.QLabel(
-            'Each row is one separately proven canonical zero-origin 48 kHz '
-            'stereo s16 WAV. Record start, original source in and duration are '
-            'integer 24000/1001 frames (exactly 2,002 samples each). Rows '
-            'are mixed TOP TO BOTTOM on the existing cut soundtrack, with '
-            'per-sample signed truncation and saturation after EACH row. '
-            'Changing row order can change clipping. Source gaps remain silent '
-            'unless an explicitly positioned row covers them. No fades, '
-            'crossfades, retiming, implicit media sync or additional clock.')
-        explanation.setWordWrap(True)
-        layout.addWidget(explanation)
-        table = QtWidgets.QTableWidget(0, 5, dialog)
-        table.setObjectName('recordAudioLayersTable')
-        table.setHorizontalHeaderLabels([
-            'Canonical WAV file', 'Record start', 'Source in',
-            'Length (frames)', 'Gain (0 / 0.5 / 1)'])
-        table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
-        table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
-        table.verticalHeader().setVisible(False)
-        table.horizontalHeader().setStretchLastSection(False)
-        table.setColumnWidth(0, 380)
-        for col in (1, 2, 3, 4):
-            table.setColumnWidth(col, 100)
-        table.setMinimumHeight(190)
-        layout.addWidget(table)
-
-        def append_layer(event=None):
-            if table.rowCount() >= 3:
-                return
-            event = event or {}
-            row = table.rowCount()
-            table.insertRow(row)
-            values = (
-                event.get('external_path', ''),
-                str(event.get('record_start_frame', 0)),
-                str(event.get('source_in_frame', 0)),
-                str(event.get('duration_frames', min(120,
-                    self._composition.total_frames()))),
-                {0: '0', 1: '0.5', 2: '1'}.get(event.get('gain_num', 2), '1'))
-            for col, value in enumerate(values):
-                table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
-            table.setCurrentCell(row, 0)
-
-        def rows():
-            # Reading the visible table, not stale hidden state, makes row
-            # order and every artist edit part of the frozen source plan.
-            result = []
-            for row in range(table.rowCount()):
-                def value(col):
-                    item = table.item(row, col)
-                    return item.text().strip() if item else ''
-                gain_text = value(4)
-                if gain_text not in ('0', '0.5', '1'):
-                    raise ValueError('Layer {} gain must be exactly 0, 0.5 or 1.'
-                                     .format(row + 1))
-                try:
-                    start, source_in, duration = (
-                        int(value(col)) for col in (1, 2, 3))
-                except ValueError:
-                    raise ValueError('Layer {} record/source/length must be '
-                                     'integer video frames.'.format(row + 1))
-                result.append(dict(
-                    external_path=value(0), record_start_frame=start,
-                    source_in_frame=source_in, duration_frames=duration,
-                    gain_num={'0': 0, '0.5': 1, '1': 2}[gain_text],
-                    gain_den=2))
-            return result
-
-        for layer in layers:
-            append_layer(layer)
-        actions = QtWidgets.QHBoxLayout()
-        add = QtWidgets.QPushButton('Add WAV event', dialog)
-        remove = QtWidgets.QPushButton('Remove selected', dialog)
-        up = QtWidgets.QPushButton('Move earlier', dialog)
-        down = QtWidgets.QPushButton('Move later', dialog)
-        browse = QtWidgets.QPushButton('Browse selected WAV…', dialog)
-        actions.addWidget(add)
-        actions.addWidget(remove)
-        actions.addWidget(up)
-        actions.addWidget(down)
-        actions.addWidget(browse)
-        layout.addLayout(actions)
-
-        def selected():
-            return table.currentRow()
-
-        def remove_selected():
-            at = selected()
-            if at >= 0:
-                table.removeRow(at)
-                if table.rowCount():
-                    table.setCurrentCell(min(at, table.rowCount()-1), 0)
-
-        def move(delta):
-            at = selected()
-            target = at + delta
-            if at < 0 or target < 0 or target >= table.rowCount():
-                return
-            for col in range(table.columnCount()):
-                a, b = table.takeItem(at, col), table.takeItem(target, col)
-                table.setItem(at, col, b)
-                table.setItem(target, col, a)
-            table.setCurrentCell(target, 0)
-
-        def browse_selected():
-            at = selected()
-            if at < 0:
-                return
-            previous = table.item(at, 0).text() if table.item(at, 0) else ''
-            selected_path, _ = QtWidgets.QFileDialog.getOpenFileName(
-                dialog, 'Select original canonical stereo PCM WAV',
-                os.path.dirname(previous) if previous else '', 'PCM WAV (*.wav)')
-            if selected_path:
-                table.setItem(at, 0, QtWidgets.QTableWidgetItem(selected_path))
-
-        add.clicked.connect(lambda *_: append_layer())
-        remove.clicked.connect(remove_selected)
-        up.clicked.connect(lambda *_: move(-1))
-        down.clicked.connect(lambda *_: move(1))
-        browse.clicked.connect(browse_selected)
-        remember = QtWidgets.QCheckBox(
-            'Remember this exact ordered audio-only edit list in the review Session',
-            dialog)
-        remember.setChecked(compatible and persisted is not None)
-        layout.addWidget(remember)
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel,
-            parent=dialog)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        accepted_choice = []
-
-        def accept_verified_intent():
-            try:
-                chosen = rows()
-                if chosen:
-                    freeze_overlay_intent(self._composition, chosen)
-                accepted_choice[:] = chosen
-            except (ValueError, TypeError) as exc:
-                QtWidgets.QMessageBox.warning(
-                    dialog, 'Invalid audio-only record layers', str(exc))
-                return
-            dialog.accept()
-
-        buttons.accepted.connect(accept_verified_intent)
-        result = (dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_())
-        if result == QtWidgets.QDialog.Accepted:
-            next_choice = accepted_choice or None
-            next_saved = (freeze_overlay_intent(self._composition, next_choice)
-                          if remember.isChecked() and next_choice else None)
-            if persisted != next_saved:
-                self.session_controller.set_view(
-                    record_audio_overlay_intent=next_saved)
-                self._schedule_scene_state_save()
-            self._record_overlay_key = key
-            self._record_overlay_choice = next_choice
-            self._invalidate_record_waveform()
-        dialog.deleteLater()
-
-    def _invalidate_record_waveform(self):
-        """A new edit/route cannot retain the old waveform's sound identity."""
-        preview = getattr(self, 'record_waveform', None)
-        if preview is not None:
-            preview.cancel()
-        self._record_audition_spec = None
-        player = getattr(self, 'player', None)
-        if player is not None and hasattr(player, 'disable_record_audio'):
-            player.disable_record_audio()
-        self._record_waveform_bins = {}
-        self._record_waveform_edit_key = None
-        if hasattr(self, 'timeline'):
-            self.timeline.clear_waveform()
-        if hasattr(self, '_tasks') and 'waveform' in self._tasks:
-            self._task_end('waveform')
-
-    def _audition_record_sound(self):
-        """User-mediated attempt to play proven PCM through Qt (no device SLA)."""
-        capabilities = (self.player.record_audio_capabilities()
-                        if hasattr(self.player, 'record_audio_capabilities') else {})
-        if capabilities.get('state') in ('preparing', 'ready', 'playing', 'paused'):
-            self._invalidate_record_waveform()
-            self.status_lbl.setText('Record audio audition stopped; source playback unchanged.')
-            return
-        self._preview_record_waveform(audition=True)
-
-    def _preview_record_waveform(self, audition=False):
-        """Explicitly authorize a *read-only* offline verified record sound view.
-
-        This is separate from source audio device playback and cannot publish
-        an export WAV. A large soundtrack/probe is processed on a QThread after
-        full immutable selection is frozen; colour provenance is confirmed only
-        by the artist, never silently inferred from FFprobe.
-        """
-        if (self._closed or not self.export_record_audio_cb.isEnabled() or
-                not self.export_record_audio_cb.isChecked() or
-                self._composition is None or
-                self._composition.mode != composition_mod.SEQUENCE):
-            return
-        try:
-            frozen = self._composite_export_snapshot()
-            if frozen.get('version') != 4 or frozen.get('audio_policy') != 'wav_pcm_v1':
-                raise ValueError('Record PCM must be explicitly selected first.')
-            full_count = self._composition.total_frames()
-            if not 1 <= full_count <= 120 or full_count != self.player.frame_count:
-                raise ValueError('Record waveform must match the actual bounded '
-                                 'viewer record clock before decoding sound.')
-            route_notes = []
-            movie_color_notes = []
-            for member, route in zip(frozen['members'], frozen['record_audio']['routes']):
-                if member['input_kind'] == 'movie':
-                    color = member['movie_color_provenance']
-                    movie_color_notes.append(
-                        '{}: {} fps, input {}, YUV {} / {}, opaque, codec {}'.format(
-                            member['occurrence_id'],
-                            member['movie_proof']['avg_frame_rate'],
-                            color['input_space'], color['yuv_matrix'],
-                            color['yuv_range'], member['movie_proof']['codec']))
-                if route['kind'] == 'external':
-                    detail = 'external 48k PCM {} · SHA256 {}'.format(
-                        route['external_path'],
-                        route['external_proof']['source_sha256'])
-                elif route['kind'] == 'embedded':
-                    detail = 'embedded audio ordinal {} (stream #{})'.format(
-                        route['audio_ordinal'], route['stream_index'])
-                else:
-                    detail = 'explicit silence'
-                route_notes.append('{}: {}'.format(member['occurrence_id'], detail))
-            notes = '\n'.join(route_notes)
-            overlays = frozen['record_audio'].get('overlays')
-            if overlays is None:
-                legacy_overlay = frozen['record_audio'].get('overlay')
-                overlays = [legacy_overlay] if legacy_overlay is not None else []
-            for overlay in overlays:
-                notes += ('\nAUDIO-ONLY OVERLAP {}: {}, SHA256 {}, record '
-                          '{} +{} frames, source in {}, gain {}/{}. '
-                          'Picture gaps are audible where this explicit '
-                          'event overlaps.'.format(
-                              overlay['occurrence_id'],
-                              overlay['external_path'],
-                              overlay['external_proof']['source_sha256'],
-                              overlay['record_start_frame'],
-                              overlay['duration_frames'],
-                              overlay['source_in_frame'],
-                              overlay['gain_num'], overlay['gain_den']))
-            movie_notes = ('\n\nExplicitly confirm these original movie '
-                           'decoder/input-color interpretations:\n' +
-                           '\n'.join(movie_color_notes)) if movie_color_notes else ''
-            if QtWidgets.QMessageBox.question(
-                    self, 'Audition verified record PCM' if audition else
-                    'Verify record waveform',
-                    'Independently decode these exact original sound sources '
-                    'for a read-only, per-frame record waveform?\n\n{}{}\n\n'
-                    '{}'.format(
-                        notes, movie_notes,
-                        ('The frozen PCM will also be sent to the local Qt '
-                         'audio output device after verification, when the '
-                         'device supports 48 kHz stereo s16. Play/pause/seek '
-                         'follow the primary video clock; physical output '
-                         'latency and drift are NOT certified.' if audition else
-                         'No pictures or sound are exported or played here. '
-                         'This is not calibrated speaker synchronization.')),
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-            for member in frozen['members']:
-                if member['input_kind'] == 'movie':
-                    # The trusted v4 record plan refuses unconfirmed YUV
-                    # provenance. Explicit approval above is required for
-                    # this preview's own in-memory frozen snapshot only.
-                    member['movie_color_provenance'].update(
-                        confirmed=True, origin='user')
-            first = frozen['members'][0]
-            rate = frozen['session_fps']
-            stage = self.export_color_stage.currentData()
-            if stage not in ('working', 'display'):
-                raise ValueError('Record waveform needs a supported color stage.')
-            # This path is an immutable spec marker, not a destination: the
-            # waveform worker is read-only and NEVER starts an ExportJob.
-            output = os.path.join(
-                os.path.dirname(first['source_path']),
-                '.framereviewer-waveform-preview.####.' +
-                ('exr' if stage == 'working' else 'png'))
-            context = dict(
-                path=output, sequence=True,
-                source_path=first['source_path'], source_id=first['source_id'],
-                start=0, end=full_count - 1, count=full_count,
-                fps=rate, source_fps=rate, out_w=first['width'],
-                out_h=first['height'], color_stage=stage,
-                color=first['color'], composite_export=frozen,
-                speed=1.0, tracking_enabled=False, burnin={}, crop=None,
-                flip_h=False, flip_v=False, note_ids=[],
-                movie_audio_policy='drop')
-            spec = ExportSpec.from_context(
-                context, source_path=first['source_path'],
-                source_id=first['source_id'])
-            # Fail before leaving UI on an actually unsupported edit. Only the
-            # final FFmpeg sample reads should happen on the background worker.
-            from ..exporting.spec import managed_record_timeline_plan
-            managed_record_timeline_plan(spec)
-            self.waveform_job.cancel()
-            self._invalidate_record_waveform()
-            self._waveform_ready = False
-            self._record_waveform_edit_key = self._record_audio_edit_key()
-            self._record_audition_spec = spec if audition else None
-            self._task_begin('waveform', 'Verifying record PCM', determinate=False)
-            self.record_waveform.request(spec, self.ffmpeg)
-            self.timeline.setToolTip('Independently verifying selected PCM '
-                                    'sources against the frozen record clock…')
-        except (ValueError, TypeError, RuntimeError, OSError) as exc:
-            self._invalidate_record_waveform()
-            QtWidgets.QMessageBox.warning(self, 'Record PCM waveform rejected', str(exc))
-
-    def _on_record_waveform_ready(self, generation, result):
-        if (self._closed or generation != self.record_waveform.generation or
-                self._record_waveform_edit_key != self._record_audio_edit_key()):
-            return
-        bins = result.get('bins') or []
-        if (len(bins) != self.player.frame_count or
-                [item.get('record_frame') for item in bins] != list(range(len(bins)))):
-            self._on_record_waveform_failed(generation,
-                'Selected PCM does not match the whole record playhead clock.')
-            return
-        self._record_waveform_bins = {
-            item['record_frame']: item for item in bins}
-        self.timeline.set_waveform([item['peak'] for item in bins],
-                                   exact_record=True)
-        self.timeline.setToolTip(
-            'Verified exact 24000/1001 record PCM: per-cut source selection, '
-            'repeated occurrences, true gaps and explicit audio-only overlays. '
-            'This is a waveform visualization, NOT live speaker/device synchronization.')
-        self._waveform_ready = True
-        self._task_end('waveform')
-        self.status_lbl.setText(
-            'Verified record waveform: {} stereo samples, {} record frames. '
-            'No audio-device playback claimed.'.format(
-                result['sample_frames'], len(bins)))
-        self._on_frame_changed(self.player.current_frame)
-        if self._record_audition_spec is not None:
-            spec = self._record_audition_spec
-            self._record_audition_spec = None
-            enable = getattr(self.player, 'enable_record_audio', None)
-            if enable is None or not enable(spec, self.ffmpeg):
-                self.status_lbl.setText(
-                    'Record waveform verified; audible Qt playback was refused '
-                    'by device or immutable transport constraints.')
-
-    def _on_record_audio_transport_state(self, state):
-        if self._closed:
-            return
-        if state in ('preparing', 'ready', 'playing', 'paused'):
-            self.record_audio_audition_btn.setText('Stop record audio audition')
-            if state == 'ready':
-                self.status_lbl.setText('Record PCM verified; Qt audio ready. '
-                                        'Start video Play to audition; hardware '
-                                        'latency is uncalibrated.')
-            elif state == 'playing':
-                self.status_lbl.setText('Record PCM routed to local Qt sound '
-                                        'output using the video record clock; '
-                                        'physical A/V sync is NOT certified.')
-        else:
-            self.record_audio_audition_btn.setText('Audition verified record audio…')
-            if state == 'unsupported':
-                self.status_lbl.setText('Record audio device or media route '
-                                        'is unsupported; no sound started.')
-
-    def _on_record_audio_transport_error(self, reason):
-        if not self._closed:
-            self.status_lbl.setText('Record sound refused: {}'.format(reason))
-
-    def _on_record_waveform_failed(self, generation, error):
-        if self._closed or generation != self.record_waveform.generation:
-            return
-        self._invalidate_record_waveform()
-        self._waveform_ready = False
-        self.timeline.setToolTip('Record PCM waveform was not verified: {}'.format(error))
-        self.status_lbl.setText('Record PCM visualization refused: {}'.format(error))
 
     def _focus_clip(self, direction):
         """Up/Down: focus the next/previous clip of a sequence composition.
@@ -6573,28 +3802,17 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.timeline.setToolTip('No verified sequence/composite soundtrack; '
                                     'waveform deliberately omitted.')
             return
-        route = self.player.audio_route
-        path = route.external_path or self.info.path
-        stream_index = route.stream_index if not route.external_path else 0
-        if not path or not os.path.isfile(path):
+        path = self.info.path
+        if not path or not os.path.isfile(path) or not self.info.has_audio:
             self.timeline.set_waveform([])
-            self.timeline.setToolTip('Selected soundtrack is unavailable: no waveform.')
+            self.timeline.setToolTip('This media has no audio.')
             return
-        # A selected nondefault track is visualized by FFmpeg even on a Qt5
-        # playback device unable to audition it. Do not infer it was heard.
-        self.timeline.setToolTip(
-            'Mono visualization: {} audio stream {} with delay {:+d} ms. '
-            'Qt5 audition of nondefault embedded tracks is backend-dependent; '
-            'the waveform does not certify speaker routing.'.format(
-                'external' if route.external_path else 'embedded',
-                stream_index, route.delay_ms))
+        self.timeline.setToolTip('')
         # A waveform cache hit may emit `ready` synchronously. Register the
         # busy task first, otherwise its completion races and leaves a spinner.
         self._task_begin('waveform', 'Audio waveform', determinate=False)
         try:
-            self.waveform_job.request(path, self.info.duration,
-                                      stream_index=stream_index,
-                                      delay_ms=route.delay_ms)
+            self.waveform_job.request(path, self.info.duration)
         except (ValueError, TypeError, OSError) as exc:
             self._task_end('waveform')
             self._waveform_ready = False
@@ -6882,6 +4100,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.tracking_lbl.setText('No tracking')
         if hasattr(self.surface, 'set_tracked_quad'):
             self.surface.set_tracked_quad(None)
+        self.surface.set_anchor_tracked(False)
         if update and (was_tracked or had_saved_track) and \
                 not self._restoring_review and not self._applying_composition and \
                 source is not None:
@@ -7056,7 +4275,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         y = int(utils.clamp(round(cy - h / 2.0), 0, self.info.height - h))
         self._applying_tracked = True
         try:
-            self.surface.set_crop((x, y, w, h))
+            self.surface.set_crop((x, y, w, h), follow_anchor=True)
         finally:
             self._applying_tracked = False
         self._update_tracking_overlay()
@@ -7078,7 +4297,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             frame_size=(self.info.width, self.info.height),
             frame_numbers=(self.info.frame_numbers if self.info.is_sequence else None),
             existing_source_frames=(self.info.sequence_source_frames
-                                    if self.info.is_sequence else None))
+                                    if self.info.is_sequence else None),
+            reference=self._reference_region(crop))
         try:
             job.validate_range()
         except (OSError, ValueError, IndexError) as exc:
@@ -7116,6 +4336,36 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._task_begin('track', 'Tracking')
         self.status_lbl.setText('Tracking crop…')
 
+    # Reference point (tracking anchor), as in the original VideoCropper:
+    # the tracker follows a window around the point and the crop keeps its
+    # offset from it, so a big crop can follow a small detail.
+    TRACK_WINDOW_MIN = 28
+    TRACK_WINDOW_MAX = 220
+
+    def _reference_region(self, crop):
+        point = self.surface.anchor_point()
+        if point is None or self.info is None:
+            return None
+        width = int(utils.clamp(crop[2], self.TRACK_WINDOW_MIN, self.TRACK_WINDOW_MAX))
+        height = int(utils.clamp(crop[3], self.TRACK_WINDOW_MIN, self.TRACK_WINDOW_MAX))
+        width, height = min(width, self.info.width), min(height, self.info.height)
+        x = int(utils.clamp(round(point[0] - width / 2.0), 0, self.info.width - width))
+        y = int(utils.clamp(round(point[1] - height / 2.0), 0, self.info.height - height))
+        return x, y, width, height
+
+    def _set_reference_point_enabled(self, enabled):
+        self.surface.set_anchor_enabled(enabled)
+        self.settings.set('tracking/reference_point', bool(enabled))
+        if enabled and self.surface.crop() is None:
+            self.status_lbl.setText('Draw a crop to place the reference point.')
+        elif enabled:
+            self.status_lbl.setText('Drag the reference point onto the detail to '
+                                    'follow, then Track Forward.')
+
+    def _on_anchor_moved(self, _fraction):
+        if self.tracking_enabled:
+            self.tracking_lbl.setText('Reference point moved · track again to use it')
+
     def _on_tracking_job_finished(self, job):
         if self._tracking_job is not job:
             return
@@ -7139,6 +4389,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracking_base_size = crop_size
         self.tracking_offset = QtCore.QPointF()
         self.tracking_enabled = bool(centers)
+        self.surface.set_anchor_tracked(self.tracking_enabled and
+                                        self.surface.anchor_enabled())
         self.tracking_lbl.setText('{} tracked frames · {}'.format(
             len(centers), self.tracking_mode.currentText()))
         self._apply_tracked_crop()
@@ -7220,1463 +4472,86 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._thumb_done += 1
         self._task_update('thumbs', 100.0 * self._thumb_done / self._thumb_total)
 
-    def _init_persistent_exports(self):
-        """Attach durable source-stage exports to the existing ExportJob.
-
-        The journal is deliberately outside the Maya scene/session. Pending
-        work persists between launches; interrupted exports need an explicit
-        Retry. A corrupt or contested journal is never reset or overwritten.
-        """
-        destination = os.environ.get('FRAMEREVIEWER_EXPORT_QUEUE') or os.path.join(
-            os.path.expanduser('~'), '.framereviewer', 'exports', 'queue.json')
-        try:
-            self._export_queue_store = ExportQueueStore(destination)
-            self._export_runner = ExportQueueRunner(
-                self._export_queue_store,
-                existing_export_job_factory(
-                    self.ffmpeg, parent=QtCore.QCoreApplication.instance()),
-                on_change=self._on_export_task_change,
-                on_idle=self._on_export_queue_idle,
-                ffprobe=self.ffprobe)
-        except (OSError, IOError, TypeError, ValueError, RuntimeError) as exc:
-            self._export_queue_store = self._export_runner = None
-            self.export_queue_list.addItem('Queue unavailable: {}'.format(exc))
-        self._refresh_export_queue_ui()
-
-    def _refresh_export_queue_ui(self):
-        store = self._export_queue_store
-        if store is None:
-            self.export_queue_summary.setText('Queue unavailable')
-            for control in (self.export_queue_start_btn, self.export_queue_cancel_btn,
-                            self.export_queue_open_btn, self.export_queue_remove_btn):
-                control.setEnabled(False)
-            return
-        current = self._selected_export_id()
-        tasks = store.tasks()
-        counts = {
-            'queued': sum(t.state == 'pending' for t in tasks),
-            'working': sum(t.state in ('running', 'committing', 'cancelling') for t in tasks),
-            'failed': sum(t.state in ('failed', 'crashed') for t in tasks),
-            'done': sum(t.state == 'succeeded' for t in tasks),
-            'cancelled': sum(t.state == 'cancelled' for t in tasks),
-        }
-        self.export_queue_summary.setText(
-            '  ·  '.join('{} {}'.format(count, status)
-                        for status, count in counts.items() if count)
-            or 'No exports yet')
-        labels = {
-            'pending': 'QUEUED', 'running': 'RUNNING', 'committing': 'FINALIZING',
-            'cancelling': 'CANCELLING', 'succeeded': 'DONE',
-            'failed': 'FAILED', 'crashed': 'INTERRUPTED', 'cancelled': 'CANCELLED',
-        }
-        self.export_queue_list.blockSignals(True)
-        try:
-            self.export_queue_list.clear()
-            if not tasks:
-                empty = QtWidgets.QListWidgetItem('No exports yet')
-                empty.setFlags(QtCore.Qt.NoItemFlags)
-                self.export_queue_list.addItem(empty)
-            for task in reversed(tasks):
-                name = os.path.basename(task.spec.path)
-                label = '{}  ·  {}'.format(labels[task.state], name)
-                if task.state in ('running', 'committing', 'cancelling'):
-                    label += '  ·  {}%'.format(task.progress)
-                item = QtWidgets.QListWidgetItem(label)
-                item.setData(QtCore.Qt.UserRole, task.id)
-                item.setToolTip('{}\n{}{}'.format(
-                    task.spec.path, labels[task.state],
-                    '\n' + task.error if task.error else ''))
-                if task.state in ('failed', 'crashed'):
-                    item.setForeground(QtGui.QBrush(QtGui.QColor(style.QUEUE_FAILED)))
-                    item.setBackground(QtGui.QBrush(QtGui.QColor(style.QUEUE_FAILED_BG)))
-                elif task.state == 'succeeded':
-                    item.setForeground(QtGui.QBrush(QtGui.QColor(style.QUEUE_SUCCESS)))
-                    item.setBackground(QtGui.QBrush(QtGui.QColor(style.QUEUE_SUCCESS_BG)))
-                if task.state in ('failed', 'crashed', 'succeeded'):
-                    font = item.font()
-                    font.setBold(True)
-                    item.setFont(font)
-                self.export_queue_list.addItem(item)
-                if task.id == current:
-                    self.export_queue_list.setCurrentItem(item)
-        finally:
-            self.export_queue_list.blockSignals(False)
-        self._update_export_queue_actions()
-
-    def _selected_export_id(self):
-        current = self.export_queue_list.currentItem()
-        return current.data(QtCore.Qt.UserRole) if current is not None else None
-
-    def _update_export_queue_actions(self):
-        store = self._export_queue_store
-        runner = self._export_runner
-        if store is None or runner is None:
-            return
-        task_id = self._selected_export_id()
-        task = store.get(task_id) if task_id else None
-        idle = runner.active_id is None
-        retry = task is not None and task.state in ('failed', 'crashed', 'cancelled')
-        self.export_queue_start_btn.setEnabled(
-            idle and (retry or store.next_pending() is not None))
-        self.export_queue_start_btn.setToolTip(
-            'Retry selected export' if retry else 'Start next queued export')
-        self.export_queue_cancel_btn.setEnabled(
-            task is not None and task.state in ('pending', 'running', 'committing'))
-        self.export_queue_open_btn.setEnabled(
-            task is not None and task.state == 'succeeded')
-        self.export_queue_remove_btn.setEnabled(
-            task is not None and store.can_remove(task.id))
-
-    def _on_export_task_change(self, task):
-        if self._closed:
-            return
-        self._refresh_export_queue_ui()
-        runner = self._export_runner
-        self._export_job = runner.active_job if runner else None
-        if task.state in ('running', 'committing', 'cancelling'):
-            self._task_begin('export', 'Exporting') if 'export' not in self._tasks else None
-            self._task_update('export', task.progress)
-        elif task.state == 'failed':
-            self.status_lbl.setText('Export failed: {}'.format(task.error))
-        elif task.state == 'succeeded':
-            self.status_lbl.setText('Export verified: {}'.format(task.spec.path))
-
-    def _on_export_queue_idle(self):
-        if self._closed:
-            return
-        self._export_job = None
-        self._task_end('export')
-        self._refresh_export_queue_ui()
-
-    def _start_export_queue(self):
-        runner = self._export_runner
-        if runner is None or runner.active_id is not None:
-            return
-        try:
-            tid = self._selected_export_id()
-            task = self._export_queue_store.get(tid) if tid else None
-            if task is not None and task.state in ('failed', 'crashed', 'cancelled'):
-                runner.retry(tid, start=True)
-            else:
-                runner.start_next()
-            self._update_export_queue_actions()
-        except (RuntimeError, ValueError, OSError) as exc:
-            self.status_lbl.setText('Cannot start export: {}'.format(exc))
-
-    def _cancel_queued_export(self):
-        tid = self._selected_export_id()
-        if tid and self._export_runner is not None:
-            try:
-                self._export_runner.cancel(tid)
-            except (RuntimeError, ValueError) as exc:
-                self.status_lbl.setText('Cannot cancel export: {}'.format(exc))
-
-    def _reveal_queued_export(self):
-        tid = self._selected_export_id()
-        if not tid or self._export_queue_store is None:
-            return
-        task = self._export_queue_store.get(tid)
-        if task.state == 'succeeded':
-            folder = os.path.dirname(task.spec.path)
-            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(folder))
-
-    def _remove_queued_export(self):
-        tid = self._selected_export_id()
-        if not tid or self._export_runner is None:
-            return
-        task = self._export_queue_store.get(tid)
-        if not self._export_queue_store.can_remove(tid):
-            return
-        choice = QtWidgets.QMessageBox.question(
-            self, 'Remove queue entry',
-            'Remove "{}" from Managed Queue?\n\n'
-            'Only its queue history will be removed. Exported files stay untouched.'.format(
-                os.path.basename(task.spec.path)),
-            QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-            QtWidgets.QMessageBox.No)
-        if choice != QtWidgets.QMessageBox.Yes:
-            return
-        row = self.export_queue_list.currentRow()
-        try:
-            self._export_runner.remove(tid)
-            self._refresh_export_queue_ui()
-            if self._export_queue_store.tasks():
-                self.export_queue_list.setCurrentRow(
-                    min(row, self.export_queue_list.count() - 1))
-            self.status_lbl.setText('Queue entry removed; exported files were kept.')
-        except (RuntimeError, ValueError, OSError) as exc:
-            self.status_lbl.setText('Cannot remove queue entry: {}'.format(exc))
-
-    def _composite_export_snapshot(self):
-        """Freeze each actual playlist member, rather than preview-only pixels.
-
-        The managed renderer receives immutable source frame maps, distinct
-        input color profiles and the same rational member clock/mode as the
-        CompositeSource. Never infer identity from a repeated media filename.
-        """
-        from fractions import Fraction
-        composition = self._composition
-        members = composition.visible_members if composition is not None else ()
-        if composition is None or not 2 <= len(members) <= 8:
-            raise ValueError('Managed composition requires 2–8 source members.')
-        is_record = composition.mode == composition_mod.SEQUENCE
-        include_record_audio = bool(is_record and
-                                    self.export_record_audio_cb.isChecked())
-        saved_audio_routes = {}
-        if include_record_audio:
-            # Stale persisted audio routes cannot silently become a different
-            # repeated Source's sound merely because filenames still match.
-            saved_audio_routes = self._saved_record_audio_routes()
-        if is_record:
-            # Actual EDL/OTIO composition describes edit occurrences, not a
-            # path list. v4 supports hard cuts/gaps only; never interpret
-            # overlapping segments as silently flattened transitions.
-            segments = composition.segments()
-            previous_end = -1
-            for segment in segments:
-                if (segment.start <= previous_end or segment.start < 0 or
-                        segment.end >= 120):
-                    raise ValueError('Managed EDL/OTIO record output supports '
-                                     'only ordered, nonoverlapping hard cuts '
-                                     'within 120 record frames; transitions '
-                                     'require separate verified delivery.')
-                previous_end = segment.end
-        if self.surface.crop() or self.act_flip_h.isChecked() or self.act_flip_v.isChecked():
-            raise ValueError('Managed composite export with crop or flip is not '
-                             'yet color/geometry verified. Clear crop and flips first.')
-        if self.surface.image_geometry().rotation:
-            raise ValueError('Reset display-only view rotation before managed '
-                             'composite output; output rotation is not supported.')
-        if self.tracking_enabled or self.player.speed != 1:
-            raise ValueError('Tracking and speed changes are not yet supported '
-                             'for managed comparisons.')
-        session_rate = (getattr(getattr(self.player, '_source', None),
-                                '_session_fps', None) or self.info.fps)
-        rate = Fraction(session_rate).limit_denominator(1001000)
-        snapshots = []
-        physical_par_required = False
-        mixed_movie_required = False
-        record_media = []
-        audio_routes = []
-        for index, member in enumerate(members):
-            logical = self.session_controller.session.source(member.source_id)
-            if logical is None:
-                raise ValueError('Comparison member {} is missing its stable Source.'
-                                 .format(member.source_id))
-            path = self.session_controller.resolved_path(logical)
-            if not path or not os.path.isfile(path):
-                raise ValueError('Comparison Source {} is not an available file.'
-                                 .format(member.source_id))
-            info = ffmpegtools.probe(self.ffprobe, QtGui.QImageReader, path)
-            if is_record:
-                record_media.append(info)
-            selected_audio = ((logical.audio or {}).get('route') or {}) if \
-                include_record_audio else {}
-            if not isinstance(selected_audio, dict):
-                raise ValueError('Record audio route metadata is not a verified mapping.')
-            occurrence_override = None
-            if (include_record_audio and
-                    self._record_audio_override_key == self._record_audio_edit_key()):
-                occurrence_override = self._record_audio_overrides.get(index)
-            elif include_record_audio:
-                occurrence_override = saved_audio_routes.get(index)
-            if occurrence_override:
-                # An explicit edit choice is a one-off export intent. Do not
-                # mutate the repeated Source's global playback audio route.
-                kind = occurrence_override.get('kind')
-                if kind == 'external':
-                    selected_audio = dict(
-                        external_path=occurrence_override.get('external_path', ''),
-                        stream_index=0, delay_ms=0, output_layout='source')
-                elif kind == 'embedded':
-                    selected_audio = dict(
-                        external_path='',
-                        stream_index=occurrence_override['stream_index'],
-                        delay_ms=0, output_layout='source')
-                elif kind == 'silence':
-                    selected_audio = {}
-                else:
-                    raise ValueError('Unknown per-edit record audio override.')
-            external_audio = selected_audio.get('external_path') or ''
-            if include_record_audio and (
-                    selected_audio.get('delay_ms', 0) != 0 or
-                    selected_audio.get('output_layout', 'source') not in
-                    ('source', 'stereo')):
-                raise ValueError('Record audio does not support independent '
-                                 'delay or programmable output routing.')
-            if external_audio and (not isinstance(external_audio, str) or
-                                   not os.path.isabs(external_audio) or
-                                   os.path.splitext(external_audio)[1].lower() != '.wav'):
-                raise ValueError('Record audio does not support external files '
-                                 'unless they are independently proven absolute '
-                                 'zero-origin PCM WAV sources.')
-            movie_proof = None
-            if not info.is_sequence:
-                from ..exporting.spec import freeze_managed_composite_movie_proof
-                allow_movie_audio = include_record_audio
-                if include_record_audio and external_audio:
-                    # External sound is not evidence of any embedded movie
-                    # stream. Only request the strict v2 movie-audio proof
-                    # when the source actually contains an audio stream.
-                    from ..playback.audio_routing import probe_audio_streams
-                    allow_movie_audio = bool(probe_audio_streams(
-                        self.ffprobe, os.path.abspath(path)))
-                movie_proof = freeze_managed_composite_movie_proof(
-                    os.path.abspath(path), ffprobe=self.ffprobe,
-                    allow_audio=allow_movie_audio)
-                mixed_movie_required = True
-            if info.is_sequence and (info.declared_frames is None and
-                    logical.timing.get('declared_frames') is not None):
-                info = info.with_authored_timeline(logical.timing['declared_frames'])
-            if info.is_sequence:
-                info = info.with_missing_policy(
-                    (logical.review or {}).get('missing_frame_policy', 'skip'))
-                exr_issue = self._unsafe_exr_delivery(info)
-                if exr_issue:
-                    raise ValueError('Member {} cannot be color-correctly exported: {}'.format(
-                        member.source_id, exr_issue))
-            if (logical.review or {}).get('view_rotation', 0):
-                raise ValueError('Managed comparison cannot export rotated member {}.'
-                                 .format(member.source_id))
-            par = Fraction(str(info.pixel_aspect_ratio)).limit_denominator(1000000)
-            physical_par_required = physical_par_required or par != 1
-            if len(info.frame_numbers) > 1000000:
-                raise ValueError('Comparison source timeline is too large.')
-            color_state = self._effective_color_state(logical)
-            frozen_color = color_state.to_dict()
-            # The supported ColorPipelineState includes alpha association;
-            # older source adapters can expose it only as an attribute. Freeze
-            # a real declared mode rather than raising KeyError or guessing
-            # that an alpha-bearing native EXR is opaque.
-            alpha_association = frozen_color.get(
-                'alpha_mode', getattr(color_state, 'alpha_mode', None))
-            if alpha_association not in ('opaque', 'straight', 'premultiplied'):
-                raise ValueError('Comparison Source {} has no verified alpha '
-                                 'association.'.format(member.source_id))
-            frozen_color['alpha_mode'] = alpha_association
-            if movie_proof is not None:
-                # One verified opaque YUV video can have a source-owned alpha
-                # mode defaulted to 'straight'. No alpha actually exists in
-                # these supported formats; freeze opaque explicitly, not an
-                # invented transparent movie channel. Artist confirmation is
-                # required below before this plan can be enqueued.
-                frozen_color['alpha_mode'] = 'opaque'
-                labels = logical.frame_mapping().source_frames
-                if len(labels) != movie_proof['frame_count'] or any(
-                        b != a + 1 for a, b in zip(labels, labels[1:])):
-                    raise ValueError('Movie {} has a non-consecutive or stale '
-                                     'source frame mapping; refresh its Source '
-                                     'metadata before export.'.format(member.source_id))
-            else:
-                labels = list(info.frame_numbers)
-            member_dict = member.to_dict()
-            member_dict.update(
-                # `CompositionMember.frame_count` describes RECORD duration in
-                # EDL edits. The underlying Source length is distinct and
-                # stays identical across repeated edit occurrences.
-                frame_count=len(labels),
-                source_path=os.path.abspath(info.path),
-                width=info.width, height=info.height,
-                pixel_aspect=('{}/{}'.format(par.numerator, par.denominator)
-                              if par != 1 or movie_proof is not None else 1),
-                seq_files=([os.path.abspath(p) for p in info.sequence_files]
-                           if info.is_sequence else []),
-                frame_numbers=list(labels),
-                existing_frame_numbers=(list(info.sequence_source_frames)
-                                        if info.is_sequence else []),
-                source_fps=(movie_proof['avg_frame_rate'] if movie_proof else
-                            str(Fraction(*info.fps_rational)
-                                if info.fps_rational else
-                                Fraction(str(info.fps)).limit_denominator(1001000))),
-                missing_frame_policy=(info.missing_policy if info.is_sequence
-                                      else 'hold'),
-                alpha_mode=frozen_color['alpha_mode'], color=frozen_color)
-            if movie_proof is not None:
-                stream_yuv = {'bt709': 'bt709', 'bt470bg': 'bt601',
-                              'smpte170m': 'bt601', 'bt2020nc': 'bt2020'}
-                member_dict.update(
-                    input_kind='movie', movie_proof=movie_proof,
-                    movie_color_provenance={
-                        'confirmed': False, 'origin': 'unconfirmed',
-                        'input_space': frozen_color['input_space'],
-                        'alpha_mode': 'opaque',
-                        'yuv_matrix': stream_yuv[movie_proof['color_space']],
-                        'yuv_range': ('full' if movie_proof['color_range'] == 'pc'
-                                      else 'limited')})
-            else:
-                member_dict['input_kind'] = 'image_sequence'
-            if is_record:
-                segment = segments[index]
-                # An EDL occurrence may use a different clip/event title for
-                # the same Source. Freeze stable Source metadata separately
-                # from occurrence_id, preventing a harmless different clip
-                # label from appearing to change its pixel/color identity.
-                member_dict['name'] = logical.name
-                expected_speed = Fraction(member_dict['source_fps']) / rate
-                frozen_speed = (member.rate if member.rate is not None
-                                else expected_speed)
-                if frozen_speed != expected_speed:
-                    raise ValueError('Managed record export does not support '
-                                     'retimed edit {}. Its source frames per '
-                                     'record frame must match the actual '
-                                     'source/session FPS rational.'.format(index))
-                member_dict.update(
-                    occurrence_id='record-edit-{:03d}-{}'.format(
-                        index, member.source_id),
-                    session_offset=segment.start,
-                    record_length=segment.count,
-                    rate='{}/{}'.format(frozen_speed.numerator,
-                                        frozen_speed.denominator))
-                if include_record_audio:
-                    if occurrence_override and occurrence_override['kind'] == 'silence':
-                        if movie_proof is not None:
-                            raise ValueError('Movie edit audio cannot be silently '
-                                             'dropped; only image edits may '
-                                             'select explicit record silence.')
-                        audio_routes.append(dict(
-                            occurrence_id=member_dict['occurrence_id'],
-                            kind='silence'))
-                    elif external_audio:
-                        from ..exporting.external_audio_proof import (
-                            freeze_external_record_audio_proof)
-                        proof = freeze_external_record_audio_proof(
-                            external_audio, ffprobe=self.ffprobe)
-                        if selected_audio.get('stream_index', 0) != 0:
-                            raise ValueError('Record external PCM WAV has only '
-                                             'one verified audio stream (ordinal zero).')
-                        audio_routes.append(dict(
-                            occurrence_id=member_dict['occurrence_id'],
-                            kind='external', external_path=external_audio,
-                            audio_ordinal=0, stream_index=0,
-                            external_proof=proof))
-                    elif movie_proof is None:
-                        # Image plates contain no synchronized soundtrack.
-                        # Their silence is an explicit part of the requested
-                        # record output, not an inferred missing movie track.
-                        audio_routes.append(dict(
-                            occurrence_id=member_dict['occurrence_id'],
-                            kind='silence'))
-                    else:
-                        ordinal = selected_audio.get('stream_index', 0)
-                        tracks = movie_proof.get('audio_tracks') or []
-                        if (type(ordinal) is not int or ordinal < 0 or
-                                ordinal >= len(tracks)):
-                            raise ValueError('Record edit {} lacks its selected '
-                                             'verified embedded audio ordinal.'
-                                             .format(index + 1))
-                        audio_routes.append(dict(
-                            occurrence_id=member_dict['occurrence_id'],
-                            kind='embedded', audio_ordinal=ordinal,
-                            stream_index=tracks[ordinal]['stream_index']))
-            for window_key in ('data_window', 'display_window'):
-                if (isinstance(info.metadata, dict) and
-                        info.metadata.get(window_key) is not None):
-                    member_dict[window_key] = info.metadata[window_key]
-            snapshots.append(member_dict)
-        if is_record:
-            from ..media.delivery_gate import validate_record_delivery
-            validate_record_delivery(
-                self.session_controller.session, composition, record_media)
-            # A precision v4 record preview is only authoritative while the
-            # actual source-backed frame PRESENTED in the Maya viewport still
-            # equals the unchanged original EXR on disk. The durable worker
-            # separately freezes every output-range source; this UI gate
-            # certifies only the currently presented artist-reviewed frame,
-            # never pretends that an unviewed range was visually inspected.
-            # True gaps/outside-trim cards have no original HDR sample to hash.
-            from ..playback.composite_source import CompositeSource
-            active = getattr(self.player, '_source', None)
-            if (isinstance(active, CompositeSource) and
-                    active.composition is composition and
-                    getattr(active, '_record_preview_v4', False)):
-                current_frame = int(self.player.current_frame)
-                address = active.record_frame_identity(current_frame)
-                occurrence = address.get('occurrence_index')
-                mapped = address.get('decode_index')
-                if type(occurrence) is int and type(mapped) is int:
-                    pixmap = self.surface.frame_item.pixmap()
-                    receipt = self._comparison_presented_receipt
-                    original_proof = active.verified_record_file_proof(
-                        current_frame)
-                    correct_disk_source = False
-                    if (isinstance(original_proof, dict) and
-                            0 <= occurrence < len(snapshots)):
-                        member_proof = snapshots[occurrence]
-                        labels = list(member_proof.get(
-                            'existing_frame_numbers') or [])
-                        files = list(member_proof.get('seq_files') or [])
-                        real_label = original_proof.get('source_frame')
-                        if (len(labels) == len(files) and
-                                real_label in labels and
-                                original_proof.get('member_source_id') ==
-                                members[occurrence].source_id):
-                            frozen_file = files[labels.index(real_label)]
-                            correct_disk_source = (
-                                os.path.realpath(os.path.abspath(frozen_file)) ==
-                                original_proof.get('path'))
-                    if not (correct_disk_source and receipt is not None and
-                            receipt[0] is active and receipt[1] == current_frame and
-                            not pixmap.isNull() and
-                            receipt[2] == int(pixmap.cacheKey())):
-                        raise ValueError(
-                            'Record Working preview versus managed delivery '
-                            'requires the currently presented native EXR frame '
-                            'AND its unchanged SHA-proven original Source. '
-                            'A changed, stale, evicted or display-only plate '
-                            'must be explicitly reloaded and presented before '
-                            'another verified record export.')
-        # A width/height mismatch is a genuine native PHYSICAL field mismatch
-        # even when both plates declare PAR=1 or the same non-square ratio.
-        # Legacy v1 lacks per-member source_geometry and stretches both
-        # rasters to the entire output field; the live CPU precision viewer
-        # instead preserves centred member coverage. Select independently
-        # probed v2 physical_field_v1 for ALL image-only comparisons with
-        # different native extents, including A/B/Flicker and Wipe/Grid.
-        # Do not change the v4 record or v3 mixed movie contracts.
-        if not is_record and not mixed_movie_required and snapshots:
-            first_size = (int(snapshots[0]['width']),
-                          int(snapshots[0]['height']))
-            physical_par_required = physical_par_required or any(
-                (int(item['width']), int(item['height'])) != first_size
-                for item in snapshots[1:])
-        if (not is_record and composition.mode in (
-                composition_mod.A_B, composition_mod.FLICKER) and
-                len({(int(item['width']), int(item['height']),
-                      Fraction(str(item['pixel_aspect'])))
-                     for item in snapshots}) > 1):
-            # Different native dimensions are a geometry mismatch EVEN if PAR
-            # ratios agree: the old raw selected-source preview stretches the
-            # narrower plate, while v1/v2 Working delivery may use reference
-            # physical coverage. It is safe to queue ONLY after
-            # this exact comparison object has genuinely presented an owned
-            # Working float reference-field raster for the CURRENT frame.
-            # Capability alone or a requested seek is never a presentation
-            # receipt; a Qt-only fallback cannot prove precision pixel parity.
-            from ..playback.composite_source import CompositeSource
-            from ..core.frame_payload import FramePayload
-            active = getattr(self.player, '_source', None)
-            receipt = self._comparison_presented_receipt
-            pixmap = self.surface.frame_item.pixmap()
-            current_frame = int(self.player.current_frame)
-            original = (active._precision_cache.get(current_frame)
-                        if isinstance(active, CompositeSource) else None)
-            source_proof = (active.verified_selected_file_proof(current_frame)
-                            if isinstance(active, CompositeSource) and
-                            callable(getattr(active, 'verified_selected_file_proof', None))
-                            else None)
-            proof_matches = False
-            if isinstance(source_proof, dict):
-                selected = source_proof.get('selected_member_index')
-                if type(selected) is int and 0 <= selected < len(snapshots):
-                    chosen = snapshots[selected]
-                    real_labels = list(chosen.get('existing_frame_numbers') or [])
-                    real_files = list(chosen.get('seq_files') or [])
-                    native_label = source_proof.get('source_frame')
-                    if (source_proof.get('member_source_id') ==
-                            members[selected].source_id and
-                            len(real_labels) == len(real_files) and
-                            native_label in real_labels):
-                        path = real_files[real_labels.index(native_label)]
-                        proof_matches = (os.path.realpath(os.path.abspath(path)) ==
-                                         source_proof.get('path'))
-            parity_proven = (
-                isinstance(active, CompositeSource) and
-                active.composition is composition and
-                bool(getattr(active, 'selected_physical_parity', False)) and
-                proof_matches and
-                isinstance(original, FramePayload) and
-                original.stage == 'working' and
-                bool(original.color_metadata.get('selected_member_rectified')) and
-                receipt is not None and receipt[0] is active and
-                receipt[1] == current_frame and not pixmap.isNull() and
-                receipt[2] == int(pixmap.cacheKey()))
-            if not parity_proven:
-                raise ValueError('Nonidentical-geometry A/B or Flicker export requires '
-                                 'an actually presented, precision-correct '
-                                 'reference-field frame AND unchanged SHA-proven '
-                                 'original Source bytes. Reload a modified '
-                                 'Source and present the latest frame; stale, '
-                                 'unavailable or Qt-only previews cannot '
-                                 'enter the durable queue.')
-        if mixed_movie_required or is_record:
-            if physical_par_required:
-                raise ValueError('Mixed movie / record-timeline delivery '
-                                 'requires square-pixel members. Unequal PAR '
-                                 'is only verified for native EXR comparisons.')
-            for item in snapshots:
-                if item['input_kind'] == 'image_sequence' and (
-                        os.path.splitext(item['source_path'])[1].lower() != '.exr'
-                        or any(os.path.splitext(filename)[1].lower() != '.exr'
-                               for filename in item['seq_files'])):
-                    raise ValueError('Mixed / record output requires native '
-                                     'EXR image members (not PNG/TIFF) to prove '
-                                     'per-source square pixel geometry.')
-                item['pixel_aspect'] = '1/1'
-        if is_record:
-            size = (snapshots[0]['width'], snapshots[0]['height'])
-            if any((item['width'], item['height']) != size for item in snapshots):
-                raise ValueError('Managed hard-cut record output requires '
-                                 'identical original source raster sizes; '
-                                 'implicit per-cut stretching is unverified.')
-        if physical_par_required:
-            # Explicit opt-in v2: EXR windows/PAR are verified again against
-            # EACH decoded source frame by the durable export worker.
-            for member in snapshots:
-                if (os.path.splitext(member['source_path'])[1].lower() != '.exr' or
-                        any(os.path.splitext(path)[1].lower() != '.exr'
-                            for path in member['seq_files'])):
-                    raise ValueError(
-                        'Unequal-PAR managed comparisons require every member '
-                        'to be a native EXR image sequence. Member {} has '
-                        'unverifiable PAR/window geometry.'.format(
-                            member['source_id']))
-                par = Fraction(str(member['pixel_aspect'])).limit_denominator(1000000)
-                ratio = '{}/{}'.format(par.numerator, par.denominator)
-                size = [member['width'], member['height']]
-                full = [0, 0, size[0], size[1]]
-                member['pixel_aspect'] = ratio
-                member['source_geometry'] = {
-                    'version': 1, 'size': size, 'pixel_aspect': ratio,
-                    'data_window': list(member.get('data_window', full)),
-                    'display_window': list(member.get('display_window', full)),
-                    'rotation': 0}
-        mode_keys = {
-            'a_b': ('active',), 'flicker': ('flicker_frames',),
-            'blend': ('blend',),
-            'wipe': ('wipe', 'orientation'), 'split': ('orientation',),
-            'checker': ('checker_size',), 'over': (), 'grid': (),
-            'difference': (), 'inverted_difference': ()}
-        frozen = {'version': (4 if is_record else
-                            3 if mixed_movie_required else
-                            2 if physical_par_required else 1),
-                'geometry_model': (
-                    'square_pixel_v1' if mixed_movie_required or is_record else
-                    ('grid_stretch_v1' if composition.mode == 'grid'
-                     else 'physical_field_v1') if physical_par_required else None),
-                'mode': composition.mode,
-                'parameters': ({} if is_record else
-                               {key: copy.deepcopy(value)
-                                for key, value in composition.parameters.items()
-                                if key in mode_keys.get(composition.mode, ())}),
-                'session_fps': str(rate),
-                'audio_policy': ('wav_pcm_v1' if include_record_audio else 'drop'),
-                'members': snapshots}
-        if include_record_audio:
-            frozen['record_audio'] = {
-                'version': 1, 'file': 'record_audio.wav',
-                'sample_rate': 48000, 'channels': 2,
-                'sample_format': 's16le', 'routes': audio_routes}
-            from .record_audio_overlay_intent import restore_overlay_intent
-            persisted_overlay = restore_overlay_intent(
-                composition, self.session_controller.session.view.get(
-                    'record_audio_overlay_intent'))
-            overlay_choice = (self._record_overlay_choice
-                              if self._record_overlay_key == self._record_audio_edit_key()
-                              else persisted_overlay)
-            if overlay_choice is not None:
-                from ..exporting.external_audio_proof import (
-                    freeze_external_record_audio_proof)
-                ordered = (overlay_choice if isinstance(overlay_choice, list)
-                           else [overlay_choice])
-                if not 1 <= len(ordered) <= 3:
-                    raise ValueError('Record audio supports 1–3 explicit '
-                                     'ordered audio-only events, never an '
-                                     'unbounded implicit music mix.')
-                frozen_overlays = []
-                for i, layer in enumerate(ordered):
-                    if (layer['record_start_frame'] +
-                            layer['duration_frames'] > composition.total_frames()):
-                        raise ValueError('Audio-only event {} extends beyond '
-                                         'the actual record playhead; no silent '
-                                         'trim.'.format(i+1))
-                    proof = freeze_external_record_audio_proof(
-                        layer['external_path'], ffprobe=self.ffprobe)
-                    frozen_overlays.append(dict(
-                        layer, occurrence_id='record-overlay-{:03d}'.format(i+1),
-                        kind='external', audio_ordinal=0, stream_index=0,
-                        external_proof=proof))
-                if isinstance(overlay_choice, list):
-                    frozen['record_audio']['overlays'] = frozen_overlays
-                else:
-                    # Preserve every existing v1 Session, queue and receipt.
-                    frozen['record_audio']['overlay'] = frozen_overlays[0]
-        want_record_mov = (getattr(self, 'export_record_av_cb', None) is not None
-                           and self.export_record_av_cb.isChecked())
-        want_record_rgba16 = (
-            getattr(self, 'export_record_rgba16_cb', None) is not None and
-            self.export_record_rgba16_cb.isChecked())
-        if want_record_mov or want_record_rgba16:
-            if (not is_record or not include_record_audio or
-                    self.export_color_stage.currentData() != 'display'):
-                raise ValueError('Record MOV/RGBA16 NUT requires explicit '
-                                 'verified PCM and Display SDR PNG sequence output.')
-            from ..exporting.record_av_mux import freeze_record_av_sources
-            first = snapshots[0]
-            # Freeze ORIGINAL movie/EXR bytes ONCE for both optional derivative
-            # formats, before either derivative flag is in the frozen plan.
-            # This spec never writes output or self-validates an absent flag.
-            provisional = ExportSpec.from_context(dict(
-                source_path=first['source_path'], source_id=first['source_id'],
-                path=os.path.join(os.path.dirname(first['source_path']),
-                                  '.record-av-source-proof.####.png'),
-                start=self.player.in_frame, end=self.player.out_frame,
-                count=self.player.out_frame - self.player.in_frame + 1,
-                fps=str(rate), source_fps=str(rate),
-                out_w=first['width'], out_h=first['height'],
-                color_stage='display', sequence=True,
-                composite_export=frozen),
-                source_path=first['source_path'], source_id=first['source_id'])
-            source_files = freeze_record_av_sources(provisional)
-        if want_record_mov:
-            from ..exporting.record_av_mux import CONFIG
-            frozen['record_av'] = dict(
-                CONFIG, source_files=copy.deepcopy(source_files))
-        if want_record_rgba16:
-            from ..exporting.record_rgba16_mux import CONFIG
-            frozen['record_rgba16'] = dict(
-                CONFIG, source_files=copy.deepcopy(source_files))
-        return frozen
-
-    def _export_composition(self):
-        """Queue one bounded, provenance-rich comparison from the actual UI."""
-        try:
-            stage = self.export_color_stage.currentData() or 'source'
-            if stage == 'source':
-                raise ValueError('A composition has no single original Source '
-                                 'color stage; select Working EXR or Display.')
-            if self._export_runner is None:
-                raise ValueError('Durable export queue is unavailable.')
-            out_w, out_h = self._parse_out_res()
-            out_w, out_h = max(2, out_w - out_w % 2), max(2, out_h - out_h % 2)
-            frozen = self._composite_export_snapshot()
-            if frozen['version'] == 2:
-                if frozen['mode'] != 'grid':
-                    from fractions import Fraction
-                    first = frozen['members'][0]
-                    par = Fraction(first['pixel_aspect'])
-                    out_w = (first['width'] * par.numerator * 2 +
-                             par.denominator) // (2 * par.denominator)
-                    out_h = first['height']
-                if out_w < 1 or out_h < 1:
-                    raise ValueError('Invalid physical-field comparison output size.')
-            if (self.fps_combo.currentData() != 'source' and
-                    frozen['session_fps'] != '24'):
-                raise ValueError('Precision composites retain their exact '
-                                 'session FPS. Select Source frame rate; '
-                                 'composite resampling is not yet verified.')
-            if self.player.out_frame - self.player.in_frame + 1 > 10000:
-                raise ValueError('Managed composite export is limited to 10,000 frames.')
-        except (ValueError, OSError, RuntimeError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Managed composition export', str(exc))
-            return
-        dialog = ExportOptionsDialog(self, self.info.path,
-                                     os.path.dirname(self.info.path), stage=stage)
-        with_record_pcm = (frozen['version'] == 4 and
-                           frozen.get('audio_policy') == 'wav_pcm_v1')
-        with_record_mov = (with_record_pcm and
-                           frozen.get('record_av') is not None)
-        with_record_rgba16 = (with_record_pcm and
-                              frozen.get('record_rgba16') is not None)
-        if frozen['version'] in (2, 3, 4):
-            # Do not offer unsupported MP4 and then reject the artist after
-            # confirmation. Exact physical and mixed delivery is image-only.
-            dialog.video_cb.setChecked(False)
-            dialog.video_cb.setEnabled(False)
-            dialog.sequence_cb.setChecked(True)
-            dialog.warning.setText(
-                'Managed image-sequence delivery uses one durable folder: '
-                + ('native EXR pixel aspect will be rectified to square pixels.'
-                   if frozen['version'] == 2 else
-                   'EDL/OTIO cuts/gaps use the frozen per-edit record clock; '
-                   'transparent gaps and source color are retained. '
-                   + ('An explicitly selected, independently verified 48 kHz '
-                      'stereo PCM WAV will be published INSIDE the same atomic '
-                      'image-sequence folder, with source and output checks. '
-                      + ('An opt-in 8-bit SDR lossless RGB/PCM MOV derivative '
-                         'will also be independently decoded and published '
-                         'in that same folder, with transparent PNG pixels '
-                         'composited onto black and no HDR/alpha claim.'
-                         if with_record_mov else '')
-                      + ('An additional lossless FFV1 16-bit straight RGBA '
-                         'and 48 kHz PCM NUT movie will be published in the '
-                         'SAME folder, with exact 24000/1001 timestamps and '
-                         'independent full pixel/alpha/sample checks. It is '
-                         'Display SDR, NOT source HDR; third-party NUT '
-                         'player support is limited.'
-                         if with_record_rgba16 else '')
-                      if with_record_pcm else 'Audio is omitted.')
-                   if frozen['version'] == 4 else
-                   'the explicitly confirmed CFR movie and EXR members will '
-                   'be composited in working light; original audio is omitted.'))
-            dialog.warning.show()
-        result = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
-        if result != QtWidgets.QDialog.Accepted:
-            return
-        movie_details = []
-        if frozen['version'] in (3, 4):
-            for member in frozen['members']:
-                if member['input_kind'] == 'movie':
-                    proof = member['movie_proof']
-                    yuv = member['movie_color_provenance']
-                    movie_details.append(
-                        '{} — {} fps, {} frames, input {}, YUV {} / {}, '
-                        'opaque, codec {}, {}. The source file and all '
-                        'frame timestamps were probed.'.format(
-                            member['source_id'], proof['avg_frame_rate'],
-                            proof['frame_count'], yuv['input_space'],
-                            yuv['yuv_matrix'], yuv['yuv_range'],
-                            proof['codec'], proof['pix_fmt']))
-        audio_details = []
-        if with_record_pcm:
-            for route in frozen['record_audio']['routes']:
-                if route['kind'] == 'silence':
-                    audio_details.append('{}: EXPLICIT SILENCE (image edit)'.format(
-                        route['occurrence_id']))
-                elif route['kind'] == 'external':
-                    proof = route['external_proof']
-                    audio_details.append(
-                        '{}: EXTERNAL zero-origin PCM WAV {}, stream #{}, '
-                        '48 kHz stereo; source SHA256 {}, {} sample frames '
-                        '(original file frozen/independently rechecked)'.format(
-                            route['occurrence_id'], route['external_path'],
-                            route['stream_index'], proof['source_sha256'],
-                            proof['sample_frames']))
-                else:
-                    audio_details.append('{}: embedded audio ordinal {}, '
-                                         'container stream #{}, unshifted '
-                                         '48 kHz stereo PCM'.format(
-                                             route['occurrence_id'],
-                                             route['audio_ordinal'],
-                                             route['stream_index']))
-            overlays = frozen['record_audio'].get('overlays')
-            if overlays is None:
-                legacy_overlay = frozen['record_audio'].get('overlay')
-                overlays = [legacy_overlay] if legacy_overlay is not None else []
-            for overlay in overlays:
-                audio_details.append(
-                    '{}: EXTRA AUDIO-ONLY OVERLAP, independently verified '
-                    'WAV {}, SHA256 {}, record frames {}–{}, original in {}, '
-                    'constant gain {}/2, saturated signed PCM mix; explicitly '
-                    'audible over source gaps. No crossfade or retime.'.format(
-                        overlay['occurrence_id'], overlay['external_path'],
-                        overlay['external_proof']['source_sha256'],
-                        overlay['record_start_frame'],
-                        overlay['record_start_frame'] +
-                        overlay['duration_frames'] - 1,
-                        overlay['source_in_frame'], overlay['gain_num']))
-            if len(overlays) > 1:
-                audio_details.append(
-                    'ORDERED MIX: apply the preceding {} separately authored '
-                    'WAV events in exactly this order with signed PCM16 '
-                    'saturation after EACH step. Reordering can change '
-                    'clipping; no commutative floating-point mix is claimed.'
-                    .format(len(overlays)))
-        audio_message = ('Record PCM sidecar, selected per occurrence:\n' +
-                         '\n'.join(audio_details) + '\nGaps without an authored '
-                         'audio-only event become exact silence. External audio '
-                         'is accepted ONLY when separately '
-                         'verified from canonical zero-origin PCM. There is no '
-                         'crossfade, delay, retime, unverified source clock '
-                         'or movie mux.\n\n'
-                         if with_record_pcm else 'Audio is explicitly omitted. ')
-        if with_record_mov:
-            audio_message += (
-                '\nOPT-IN RECORD MOV: lossless H.264 RGB 8-bit Display SDR '
-                'and exact 48 kHz stereo PCM, built FROM the staged PNG16/WAV '
-                'references. Native HDR/16-bit/alpha are NOT retained in MOV; '
-                'the explicitly chosen black matte and 8-bit SDR quantization '
-                'will be independently pixel-checked after decoding. MOV, WAV '
-                'and reference frames publish or rollback together.\n\n')
-        if with_record_rgba16:
-            audio_message += (
-                '\nOPT-IN RECORD RGBA16 NUT: lossless FFV1 16-bit straight '
-                'RGBA Display SDR and selected 48 kHz stereo PCM, FROM the '
-                'staged PNG16/WAV reference assets. Exact rational '
-                '24000/1001 video and 1/48000 video/audio timestamps; every '
-                'decoded 16-bit channel, transparent alpha and audio sample '
-                'must match independently. This is NOT native HDR/linear EXR '
-                'and the NUT container has limited player compatibility. '
-                'This folder and its optional MOV publish atomically.\n\n')
-        if QtWidgets.QMessageBox.question(
-                self, 'Confirm Composite Export',
-                'Render the selected comparison/record timeline in {} space using a frozen '
-                'color interpretation per member?\n\n{}{}{}Notes are not burned in. Unsupported transforms '
-                'fail without replacing '
-                'existing outputs.'.format(
-                    stage.title(),
-                    ('These members are verified image sequences.\n\n'
-                     if not movie_details else
-                     'Explicitly CONFIRM these movie decoding/input-color '
-                     'interpretations (metadata alone is not consent):\n' +
-                     '\n'.join(movie_details) + '\n\n'),
-                    'Non-square source pixels will be rectified to a '
-                    'square-pixel image sequence using frozen native EXR '
-                    'geometry; movie output is unsupported.\n\n'
-                    if frozen['version'] == 2 else '', audio_message),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-            return
-        if frozen['version'] in (3, 4):
-            # `origin=user` is assigned only AFTER this explicit confirmation,
-            # never inferred from FFprobe metadata or a saved Source profile.
-            for member in frozen['members']:
-                if member['input_kind'] == 'movie':
-                    member['movie_color_provenance'].update(
-                        confirmed=True, origin='user')
-        first = frozen['members'][0]
-        fps = frozen['session_fps']
-        context = dict(
-            source_path=first['source_path'], source_id=first['source_id'],
-            start=self.player.in_frame, end=self.player.out_frame,
-            count=self.player.out_frame - self.player.in_frame + 1,
-            source_fps=frozen['session_fps'], fps=fps, out_w=out_w, out_h=out_h,
-            color_stage=stage, color=self._effective_color_state(
-                self.session_controller.session.source(first['source_id'])).to_dict(),
-            composite_export=frozen, speed=1.0, tracking_enabled=False,
-            tracking_quads={}, burnin={}, crop=None, flip_h=False,
-            flip_v=False, note_ids=[], movie_audio_policy='drop')
-        try:
-            queued = []
-            for path in dialog.paths():
-                if frozen['version'] in (2, 3, 4) and '.####.' not in path:
-                    raise ValueError('Native-PAR, mixed movie or record composites require '
-                                     'Working EXR / Display PNG image-sequence '
-                                     'delivery; MP4 is not verified.')
-                spec = ExportSpec.from_context(
-                    dict(context, path=os.path.abspath(path),
-                         sequence='.####.' in path),
-                    source_path=first['source_path'], source_id=first['source_id'])
-                if with_record_mov:
-                    from ..exporting.record_av_mux import validate_record_av
-                    validate_record_av(spec, frozen)
-                if with_record_rgba16:
-                    from ..exporting.record_rgba16_mux import validate_record_rgba16
-                    validate_record_rgba16(spec, frozen)
-                queued.append(self._export_runner.enqueue(
-                    spec, seq_files=(), width=first['width'],
-                    height=first['height'],
-                    overwrite=bool(dialog.overwrite_cb.isChecked())))
-        except (RuntimeError, ValueError, OSError, TypeError) as exc:
-            QtWidgets.QMessageBox.critical(self, 'Composite export rejected', str(exc))
-            return
-        self.player.pause()
-        self.status_lbl.setText('Queued {} managed composite output(s).'.format(
-            len(queued)))
-        self._start_export_queue()
-
-    def _frozen_managed_movie_audio(self):
-        """Freeze the explicitly selected embedded track, not a device route.
-
-        Audio can accompany verified CFR Display MP4 only with an unchanged
-        rational video clock, zero start offsets and an unambiguous embedded
-        source track. This is a bounded read-only FFprobe, never a silent
-        adaptation of a user-selected external soundtrack or audio delay.
-        """
-        import subprocess
-        from fractions import Fraction
-        if self.info is None or self.info.is_sequence or self._composition is not None:
-            raise ValueError('Managed soundtrack preservation needs one movie source.')
-        route = self.player.audio_route
-        if (route.external_path or route.delay_ms or
-                route.output_layout not in ('source', 'stereo')):
-            raise ValueError('External audio, audio delay and forced audio routing '
-                             'cannot be verified in managed delivery. Clear '
-                             'these playback choices or export video-only.')
-        args = [self.ffprobe, '-v', 'error', '-show_entries',
-                'stream=index,codec_type,codec_name,channels,sample_rate,time_base,start_time',
-                '-of', 'json', self.info.path]
-        kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                      timeout=20, env=ffmpegtools.media_environment())
-        kwargs.update(ffmpegtools._no_window_kwargs())
-        try:
-            response = subprocess.run(args, **kwargs)
-            if response.returncode or len(response.stdout) > 256 * 1024:
-                raise ValueError('Source audio/PTS metadata unavailable or oversized.')
-            streams = json.loads(response.stdout.decode('utf-8'))['streams']
-            video_tracks = [s for s in streams if s.get('codec_type') == 'video']
-            if len(video_tracks) != 1:
-                raise ValueError('Audio-preserving managed delivery requires '
-                                 'exactly one source video stream.')
-            video = video_tracks[0]
-            if abs(Fraction(str(video['start_time']))) > Fraction(1, 1000):
-                raise ValueError('Movie video PTS starts away from zero; '
-                                 'managed soundtrack alignment is unverified.')
-            tracks = [s for s in streams if s.get('codec_type') == 'audio']
-            selected = tracks[route.stream_index]
-            input_rate = int(selected['sample_rate'])
-            channels = int(selected['channels'])
-            source_time_base = str(Fraction(selected['time_base']))
-            if (input_rate not in (44100, 48000) or channels != 2 or
-                    abs(Fraction(str(selected['start_time']))) >
-                    Fraction(1, 1000)):
-                raise ValueError('Selected audio must be stereo at 44.1/48 kHz '
-                                 'with a zero start offset. No unverified '
-                                 'mono/surround remixes are performed.')
-        except (KeyError, IndexError, TypeError, ZeroDivisionError,
-                OverflowError, OSError, UnicodeError, StopIteration,
-                subprocess.SubprocessError, json.JSONDecodeError) as exc:
-            raise ValueError('Cannot establish selected embedded audio identity: {}'
-                             .format(exc))
-        frozen = {
-            'version': 1, 'confirmed': True, 'source': 'embedded',
-            'stream_index': int(selected['index']), 'codec': 'aac',
-            'sample_rate': 48000, 'channels': 2, 'bit_rate': 192000,
-            'offset_ms': 0, 'alignment': 'cfr_frame_count',
-            'source_time_base': source_time_base,
-            'source_sample_rate': input_rate}
-        return frozen
-
-    def _export_stabilized(self):
-        """Bounded, opt-in native precision stabilization via the ONE queue.
-
-        Stage only verified linear Working float EXR. The capture model is the
-        same frozen signed tracking transform as the live preview. Preview
-        camera shifts and note overlays must never be mistaken for baked output.
-        """
-        from fractions import Fraction
-        plan = self._stabilization_plan
-        source = self.session_controller.current
-        try:
-            if (plan is None or source is None or self.info is None or
-                    not self.info.is_sequence or self._composition is not None):
-                raise ValueError('A single native EXR Source with a verified '
-                                 'stabilization preview is required.')
-            if (self.export_color_stage.currentData() != 'working' or
-                    self.fps_combo.currentData() != 'source' or
-                    self.player.speed != 1.0):
-                raise ValueError('Stabilization currently delivers only full '
-                                 'native-resolution Working float EXR at exact '
-                                 'original source FPS, normal speed.')
-            mapping = self.info.frame_mapping()
-            start, end = self.player.in_frame, self.player.out_frame
-            if (start < 0 or end >= self.info.frame_count or
-                    end < start or end - start + 1 > 60):
-                raise ValueError('Stabilized output is bounded to 1–60 original '
-                                 'consecutive display frames.')
-            labels = [mapping.display_to_source(index)
-                      for index in range(start, end + 1)]
-            if (any(label not in plan.source_frames for label in labels) or
-                    plan.anchor_source_frame not in labels):
-                raise ValueError('Selected export range must be completely '
-                                 'covered by the measured stabilization and '
-                                 'contain its original fixed anchor frame.')
-            if ((self.surface.image_geometry().rotation != 0) or
-                    abs(self.info.pixel_aspect_ratio - 1.0) > 1e-7):
-                raise ValueError('Baked stabilization requires unrotated '
-                                 'square-pixel original EXR geometry.')
-            existing = dict(zip(self.info.sequence_source_frames,
-                                self.info.sequence_files))
-            if any(label not in existing for label in labels):
-                raise ValueError('The marked range contains an absent original '
-                                 'source plate; held pixels are not delivered.')
-            from ..exporting.stabilized_renderer import (
-                freeze_stabilized_export, validate_stabilized_export)
-            color = self._effective_color_state(source).to_dict()
-            frozen = freeze_stabilized_export(
-                self.info, source.id, source.review.get('tracking_v1'),
-                labels, {label: os.path.abspath(existing[label])
-                         for label in labels}, source_color=color,
-                alpha_mode=color.get('alpha_mode'),
-                flip_h=self.act_flip_h.isChecked(),
-                flip_v=self.act_flip_v.isChecked(), rotation=0,
-                anchor_source_frame=plan.anchor_source_frame)
-            validate_stabilized_export(
-                frozen, info=self.info, source_id=source.id,
-                tracking_v1=source.review['tracking_v1'])
-            if any(tuple(row['offset']) != plan.offset(row['source_frame'])
-                   for row in frozen['frames']):
-                raise ValueError('Managed stabilization transform is not '
-                                 'identical to the accepted Qt preview.')
-            exact_fps = str(Fraction(*self.info.frame_mapping().fps_rational))
-        except (ValueError, RuntimeError, OSError, KeyError, TypeError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Stabilized export unavailable',
-                                          str(exc))
-            return
-        dialog = ExportOptionsDialog(
-            self, self.info.path, os.path.dirname(self.info.path), stage='working')
-        dialog.video_cb.setChecked(False)
-        dialog.video_cb.setEnabled(False)
-        dialog.sequence_cb.setChecked(True)
-        dialog.warning.setText(
-            'Verified Working float32 RGBA EXR only. Native source pixels and '
-            'negative/HDR values remain scene-linear. Each tracked translation '
-            'is baked with genuine zero-alpha unsupported edges. Preview crop, '
-            'annotations, display LUT, audio, and burn-ins are NOT included.')
-        dialog.warning.show()
-        choice = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
-        if choice != QtWidgets.QDialog.Accepted:
-            return
-        paths = dialog.paths()
-        if (len(paths) != 1 or not paths[0].lower().endswith('.####.exr')):
-            QtWidgets.QMessageBox.warning(self, 'Stabilized export unavailable',
-                                          'Select only a Working EXR image sequence.')
-            return
-        if QtWidgets.QMessageBox.question(
-                self, 'Confirm baked stabilization',
-                'Render {} original signed source frames using the immutable '
-                'verified translation track for logical Source {}?\n\n'
-                'Anchor frame: {}. FPS: {}. Frame size: {} × {}.\n'
-                'RGBA float Working output; edges outside actual plate pixels '
-                'will be transparent. This is NOT the cropped or color-display '
-                'preview and has NO audio/notes.\n\n'
-                'Queue one verified native EXR sequence?'.format(
-                    len(labels), source.id, plan.anchor_source_frame,
-                    exact_fps, self.info.width, self.info.height),
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-            return
-        context = dict(
-            path=os.path.abspath(paths[0]), source_path=os.path.abspath(self.info.path),
-            source_id=source.id, start=start, end=end, count=len(labels),
-            fps=exact_fps, source_fps=exact_fps,
-            out_w=self.info.width, out_h=self.info.height,
-            color_stage='working', sequence=True, color=color,
-            frame_numbers=list(mapping.source_frames),
-            existing_frame_numbers=list(self.info.sequence_source_frames),
-            missing_frame_policy=self.info.missing_policy,
-            stabilization_export=frozen,
-            speed=1.0, tracking_enabled=False, tracking_quads={},
-            flip_h=self.act_flip_h.isChecked(),
-            flip_v=self.act_flip_v.isChecked(), crop=None, burnin={}, note_ids=[])
-        try:
-            spec = ExportSpec.from_context(context, source_path=self.info.path,
-                                           source_id=source.id)
-            # A build without the proven stabilized QThread + durable receipt
-            # MUST fail here, never fall through to ordinary EXR delivery.
-            from ..exporting.spec import validate_managed_export
-            validate_managed_export(spec, (), (self.info.width, self.info.height))
-            self._export_runner.enqueue(
-                spec, seq_files=(), width=self.info.width,
-                height=self.info.height,
-                overwrite=bool(dialog.overwrite_cb.isChecked()))
-        except (RuntimeError, ValueError, OSError, TypeError) as exc:
-            QtWidgets.QMessageBox.warning(self, 'Stabilized export rejected', str(exc))
-            return
-        self.player.pause()
-        self.status_lbl.setText('Queued verified Working EXR stabilization '
-                                'through the durable export queue.')
-        self._start_export_queue()
-
-    def _export(self):
-        if self.info is None:
-            return
-        if self._composition is not None:
-            return self._export_composition()
-        if self._stabilization_plan is not None:
-            return self._export_stabilized()
-        if self.tracking_enabled and self.tracked_quality:
-            # The optical-flow worker holds the last real transform when it
-            # loses its features. Such a held estimate is honest for review,
-            # but silently delivering it as tracked/corrected media is not.
-            missing_motion = sorted(
-                self.info.frame_mapping().display_to_source(index)
-                for index, metric in self.tracked_quality.items()
-                if (self.player.in_frame <= index <= self.player.out_frame and
-                    metric.get('lost')))
-            if missing_motion:
-                QtWidgets.QMessageBox.warning(
-                    self, 'Tracking delivery needs correction',
-                    'Motion was lost at original source frame(s): {}{}. '
-                    'The preview held the last measured pose rather than '
-                    'inventing a transform. Retrack/correct or disable '
-                    'tracking before exporting; nothing was queued.'.format(
-                        ', '.join(str(frame) for frame in missing_motion[:10]),
-                        '…' if len(missing_motion) > 10 else ''))
-                return
-        exr_issue = self._unsafe_exr_delivery(self.info)
-        if exr_issue:
-            QtWidgets.QMessageBox.warning(
-                self, 'EXR output not yet geometrically verified',
-                'This source uses an EXR feature the current FFmpeg export '
-                'cannot preserve: {}. No video or managed output was queued.'
-                .format(exr_issue))
-            return
-        geometry = self.surface.image_geometry()
-        stage = self.export_color_stage.currentData() or 'source'
-        managed_image = bool(self.info.is_sequence and stage in ('working', 'display'))
-        view_geometry = bool(geometry.rotation or
-                             abs(geometry.pixel_aspect - 1.0) > 1e-6)
-        managed_effects = bool(managed_image and (
-            view_geometry or self.surface.crop() or
-            self.act_flip_h.isChecked() or self.act_flip_v.isChecked()))
-        if view_geometry and not managed_image:
-            QtWidgets.QMessageBox.warning(
-                self, 'Unverified export geometry',
-                'This source is displayed with rotation {}° and pixel aspect '
-                '{:g}. Select Working or Display image-sequence export to '
-                'bake these into verified square-pixel pixels. Legacy Source, '
-                'movie and composite delivery still reject this geometry.'
-                .format(geometry.rotation, geometry.pixel_aspect))
-            return
-        managed_geometry = None
-        if managed_effects:
-            from fractions import Fraction
-            from ..exporting.spec import managed_geometry_plan
-            # Pixel aspect is frozen as an explicit rational. The backend,
-            # queue and receipt repeat the same sample-domain calculations;
-            # never infer a second geometry from export widget dimensions.
-            crop = self.surface.crop() or (0, 0, self.info.width, self.info.height)
-            if any(type(value) is not int for value in crop):
-                QtWidgets.QMessageBox.warning(
-                    self, 'Invalid native crop', 'Export crop must use integer source pixels.')
-                return
-            par = Fraction(str(geometry.pixel_aspect)).limit_denominator(1000000)
-            square_width = (crop[2] * par.numerator * 2 +
-                            par.denominator) // (2 * par.denominator)
-            natural_size = ((crop[3], square_width)
-                            if geometry.rotation in (90, 270)
-                            else (square_width, crop[3]))
-            managed_geometry = {
-                'version': 1, 'input_size': [self.info.width, self.info.height],
-                'pixel_aspect': str(par), 'rotation': geometry.rotation,
-                'resample': 'linear'}
-            message = (
-                'Bake the confirmed source geometry into a square-pixel '
-                '{}-stage image sequence?\n\n'
-                'Native source: {} × {}, pixel aspect {}\n'
-                'Native post-flip crop: {}\n'
-                'Flip horizontal / vertical: {} / {}\n'
-                'Clockwise rotation: {}°\n'
-                'Required raster: {} × {} (no additional resize)\n\n'
-                'Order: flip → crop → float linear-light PAR correction → '
-                'rotate. Working EXR retains float HDR; Display PNG quantizes '
-                'after its color transform. Movie output is not available.'
-            ).format(stage.title(), self.info.width, self.info.height, par,
-                     tuple(crop), self.act_flip_h.isChecked(),
-                     self.act_flip_v.isChecked(), geometry.rotation, *natural_size)
-            if QtWidgets.QMessageBox.question(
-                    self, 'Confirm managed geometry', message,
-                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
-                return
-            out_w, out_h = natural_size
-            # Validate the *same* immutable plan that the queue will validate
-            # before opening the output chooser, not after destructive work.
-            preflight = ExportSpec.from_context(dict(
-                path=os.path.abspath(os.path.join(
-                    os.path.dirname(self.info.path),
-                    'geometry-preview.####.' + ('exr' if stage == 'working' else 'png'))),
-                source_path=self.info.path,
-                color_stage=stage, sequence=True,
-                start=self.player.in_frame, end=self.player.out_frame,
-                count=self.player.out_frame - self.player.in_frame + 1,
-                fps=self.info.fps, source_fps=self.info.fps,
-                out_w=out_w, out_h=out_h,
-                crop=self.surface.crop(),
-                flip_h=self.act_flip_h.isChecked(),
-                flip_v=self.act_flip_v.isChecked(),
-                speed=self.player.speed,
-                tracking_enabled=self.tracking_enabled,
-                tracking_quads=dict(self.tracked_quads),
-                managed_geometry_export=managed_geometry))
-            try:
-                managed_geometry_plan(preflight, (self.info.width, self.info.height))
-            except (ValueError, RuntimeError, TypeError) as exc:
-                QtWidgets.QMessageBox.warning(
-                    self, 'Managed geometry unavailable', str(exc))
-                return
-        else:
-            try:
-                out_w, out_h = self._parse_out_res()
-            except ValueError as exc:
-                QtWidgets.QMessageBox.warning(self, 'Export settings', str(exc))
-                return
-            # H.264 (yuv420p) needs even dimensions on the legacy/movie path.
-            out_w = max(2, out_w - out_w % 2)
-            out_h = max(2, out_h - out_h % 2)
-        dialog = ExportOptionsDialog(self, self.info.path, os.path.dirname(self.info.path))
-        if managed_geometry is not None:
-            dialog.video_cb.setChecked(False)
-            dialog.video_cb.setEnabled(False)
-            dialog.video_cb.setToolTip('Geometry-correct managed movies are not supported.')
-            dialog.sequence_cb.setChecked(True)
-        result = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
-        if result != QtWidgets.QDialog.Accepted:
-            return
-        if managed_geometry is not None and (not dialog.paths() or
-                any(not path.lower().endswith(
-                    '.####.' + ('exr' if stage == 'working' else 'png'))
-                    for path in dialog.paths())):
-            QtWidgets.QMessageBox.warning(
-                self, 'Managed geometry output',
-                'Only the verified image-sequence format for this color '
-                'stage can preserve the requested geometry.')
-            return
-        self._commit_review_projection()
-        mapping = self.info.frame_mapping()
-        doc = self._review_adapter.document if self._review_adapter else None
-        selected_note_ids = ([note.id for note in doc.notes
-                              if self.player.in_frame <=
-                              mapping.source_to_display(note.source_frame) <=
-                              self.player.out_frame] if doc is not None else [])
-        current_source = self.session_controller.current
-        export_fps = self.info.fps if self.fps_combo.currentData() == 'source' else 24.0
-        stage = self.export_color_stage.currentData() or 'source'
-        managed_movie = not self.info.is_sequence and stage != 'source'
-        # A movie's codec/metadata cannot establish scene-referred input
-        # interpretation. Confirm a frozen source color assumption and the
-        # deliberate absence of audio rather than silently claiming management.
-        movie_provenance = None
-        movie_audio_export = None
-        if managed_movie:
-            if self.export_preserve_audio_cb.isChecked():
-                if (stage != 'display' or len(dialog.paths()) != 1 or
-                        not dialog.paths()[0].lower().endswith('.mp4') or
-                        self.fps_combo.currentData() != 'source' or
-                        self.player.speed != 1.0):
-                    QtWidgets.QMessageBox.warning(
-                        self, 'Managed soundtrack unavailable',
-                        'Preserve audio requires one Display MP4 at the source '
-                        'frame rate and normal playback speed. Deselect '
-                        'image-sequence outputs or disable Preserve audio.')
-                    return
-                try:
-                    movie_audio_export = self._frozen_managed_movie_audio()
-                except (ValueError, RuntimeError) as exc:
-                    QtWidgets.QMessageBox.warning(
-                        self, 'Managed soundtrack unavailable', str(exc))
-                    return
-            color_state = self._effective_color_state(current_source)
-            input_space = color_state.input_space
-            matrix = None
-            video_range = None
-            pixel_format = str(self.info.pixel_format or '').casefold()
-            if pixel_format.startswith(('yuv', 'yuva', 'nv', 'p010', 'p016')):
-                tags = self.info.color_tags or {}
-                matrix = {'bt709': 'bt709', 'bt470bg': 'bt601',
-                          'smpte170m': 'bt601',
-                          'bt2020nc': 'bt2020'}.get(tags.get('color_space'))
-                video_range = {'tv': 'limited', 'pc': 'full'}.get(
-                    tags.get('color_range'))
-                if matrix is None:
-                    matrix, accepted = QtWidgets.QInputDialog.getItem(
-                        self, 'Confirm YUV Matrix',
-                        'Movie metadata does not identify a YUV matrix. '
-                        'Select the source interpretation:',
-                        ['bt709', 'bt601', 'bt2020'], 0, False)
-                    if not accepted:
-                        return
-                if video_range is None:
-                    video_range, accepted = QtWidgets.QInputDialog.getItem(
-                        self, 'Confirm YUV Range',
-                        'Movie metadata does not identify the range. '
-                        'Select the source interpretation:',
-                        ['limited', 'full'], 0, False)
-                    if not accepted:
-                        return
-            message = (
-                'Managed {} movie export requires a confirmed input color space.\n\n'
-                'Interpret this source as: {}\n'
-                'Source alpha association: {}\n'
-                'YUV matrix/range: {} / {}\n'
-                'Decode constant-frame-rate video with exact source-frame mapping.\n'
-                '{}\n\n'
-                'Continue with this frozen interpretation?'.format(
-                    stage.title(), input_space, color_state.alpha_mode,
-                    matrix or 'not YUV', video_range or 'not YUV',
-                    ('Preserve embedded audio stream #{}, convert to stereo '
-                     '48 kHz AAC, sample-trim to the selected CFR frame range; '
-                     'no external source/delay is applied.'.format(
-                         movie_audio_export['stream_index'])
-                     if movie_audio_export else
-                     'Audio will NOT be included in the managed output.')))
-            answer = QtWidgets.QMessageBox.question(
-                self, 'Confirm Managed Movie Color', message,
-                QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
-                QtWidgets.QMessageBox.No)
-            if answer != QtWidgets.QMessageBox.Yes:
-                return
-            movie_provenance = {'origin': 'user', 'confirmed': True,
-                                'input_space': input_space,
-                                'alpha_mode': color_state.alpha_mode}
-            if matrix is not None:
-                movie_provenance.update(yuv_matrix=matrix, yuv_range=video_range)
+    def _export_snapshot(self, out_w, out_h):
+        """Freeze the current crop/range/tracking state for one export."""
+        info = self.info
+        export_fps = info.fps if self.fps_combo.currentData() == 'source' else 24.0
         snapshot = dict(
             crop=self.surface.crop(), out_w=out_w, out_h=out_h,
             start=self.player.in_frame, end=self.player.out_frame,
             count=self.player.out_frame - self.player.in_frame + 1,
-            fps=export_fps, source_fps=self.info.fps, speed=self.player.speed,
+            fps=export_fps, source_fps=self.player.fps, speed=self.player.speed,
             flip_h=self.act_flip_h.isChecked(), flip_v=self.act_flip_v.isChecked(),
-            tracking_enabled=self.tracking_enabled, centers=dict(self.tracked_centers),
-            tracking_mode=self.tracking_mode.currentData(),
-            tracking_quads={key: list(points)
-                            for key, points in self.tracked_quads.items()},
-            tracking_base_size=self.tracking_base_size,
-            tracking_size=self.tracking_size,
-            tracking_offset=(self.tracking_offset.x(), self.tracking_offset.y()),
-            note_ids=selected_note_ids,
-            color=self._effective_color_state(current_source).to_dict(),
-            frame_numbers=list(self.info.frame_numbers),
-            existing_frame_numbers=list(getattr(self.info, 'sequence_source_frames', [])),
-            missing_frame_policy=getattr(self.info, 'missing_policy', 'skip'),
-            managed_movie=managed_movie,
-            managed_geometry_export=managed_geometry,
-            movie_color_provenance=movie_provenance,
-            movie_audio_policy=('preserve' if movie_audio_export else 'drop')
-                               if managed_movie else None,
-            movie_audio_export=movie_audio_export,
-            source_frames={'start': mapping.display_to_source(self.player.in_frame),
-                           'end': mapping.display_to_source(self.player.out_frame)})
+            tracking_enabled=False, centers={})
+        if self._composition is None:
+            snapshot.update(
+                tracking_enabled=self.tracking_enabled,
+                centers=dict(self.tracked_centers),
+                tracking_mode=self.tracking_mode.currentData(),
+                tracking_quads={key: list(points)
+                                for key, points in self.tracked_quads.items()},
+                tracking_base_size=self.tracking_base_size,
+                tracking_size=self.tracking_size,
+                tracking_offset=(self.tracking_offset.x(), self.tracking_offset.y()),
+                frame_numbers=list(info.frame_numbers),
+                existing_frame_numbers=list(
+                    getattr(info, 'sequence_source_frames', None) or []))
+        return snapshot
+
+    def _export(self):
+        if self.info is None:
+            return
+        if self._export_job is not None:
+            return
+        if self.tracking_enabled and self.tracked_quality and self._composition is None:
+            lost = sorted(
+                self.info.frame_mapping().display_to_source(index)
+                for index, metric in self.tracked_quality.items()
+                if (self.player.in_frame <= index <= self.player.out_frame and
+                    metric.get('lost')))
+            if lost and QtWidgets.QMessageBox.question(
+                    self, 'Tracking lost',
+                    'Tracking lost the reference at source frame(s) {}{}. Those '
+                    'frames hold the last good position. Export anyway?'.format(
+                        ', '.join(str(frame) for frame in lost[:10]),
+                        '…' if len(lost) > 10 else ''),
+                    QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
+                    QtWidgets.QMessageBox.No) != QtWidgets.QMessageBox.Yes:
+                return
         try:
-            source = self.session_controller.current
-            source_id = source.id if source is not None else ''
-            intents = build_export_intents(
-                snapshot, dialog.paths(), stage, self.info.path, source_id)
+            out_w, out_h = self._parse_out_res()
+        except ValueError as exc:
+            QtWidgets.QMessageBox.warning(self, 'Export settings', str(exc))
+            return
+        # H.264 (yuv420p) needs even dimensions.
+        out_w = max(2, out_w - out_w % 2)
+        out_h = max(2, out_h - out_h % 2)
+        dialog = ExportOptionsDialog(self, self.info.path, os.path.dirname(self.info.path))
+        result = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
+        if result != QtWidgets.QDialog.Accepted:
+            return
+        try:
+            specs = build_specs(self._export_snapshot(out_w, out_h), dialog.paths(),
+                                self.info.path)
         except Exception as exc:
             QtWidgets.QMessageBox.critical(self, 'Export failed', str(exc))
             return
-        try:
-            if stage == 'source' and not dialog.overwrite_cb.isChecked():
-                self._start_direct_exports(intents)
-            else:
-                self._start_staged_exports(
-                    intents, overwrite=dialog.overwrite_cb.isChecked())
-        except Exception as exc:
-            QtWidgets.QMessageBox.critical(self, 'Export failed', str(exc))
+        self._start_direct_exports(specs)
 
-    @property
-    def _export_queue(self):
-        """Compatibility view of direct pending work for older integrations."""
-        return self._direct_export_pending
-
-    @_export_queue.setter
-    def _export_queue(self, value):
-        self._direct_export_pending = list(value)
-
-    def _start_direct_exports(self, intents):
-        validate_new_outputs(intents)
-        self._direct_export_pending = list(intents)
+    def _start_direct_exports(self, specs):
+        self._direct_export_pending = list(specs)
         self._direct_export_done = []
         self._direct_export_failed = False
-        self._direct_export_active = None
+        self._direct_export_error = None
         self._direct_export_cancelled = False
         self.player.pause()
         self.export_cancel_btn.show()
         self.export_cancel_btn.setEnabled(True)
         self._start_next_direct_export()
 
-    def _start_staged_exports(self, intents, overwrite=False):
-        if self._export_runner is None:
-            raise RuntimeError('Managed export staging is unavailable.')
-        queued = []
-        try:
-            for intent in intents:
-                queued.append(self._export_runner.enqueue(
-                    intent.spec, seq_files=self.info.sequence_files,
-                    width=self.info.width, height=self.info.height,
-                    overwrite=overwrite))
-        except Exception:
-            for task in queued:
-                self._export_runner.cancel(task.id)
-            raise
-        self.player.pause()
-        self.status_lbl.setText('Queued {} export(s).'.format(len(queued)))
-        self._start_export_queue()
-
     def _start_next_direct_export(self):
         if not self._direct_export_pending:
             self._export_job = None
-            self._direct_export_active = None
             self._task_end('export')
             self._set_enabled(True)
             self.export_cancel_btn.setEnabled(False)
@@ -8689,77 +4564,49 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     style.ACCENT_HI, html.escape(os.path.basename(p) or p)) for p in folders]
                 self.status_lbl.setText('Export complete. Open: ' + ' | '.join(links))
             return
-        intent = self._direct_export_pending.pop(0)
-        public_context, public_spec = intent.context, intent.spec
-        try:
-            active, staged_context = DirectStage.create(
-                public_context, public_spec)
-            self._direct_export_active = active
-        except Exception as exc:
-            self._on_direct_export_error(str(exc))
-            return
+        spec = self._direct_export_pending.pop(0)
         self._set_enabled(False)
         index = len(self._direct_export_done) + 1
         total = index + len(self._direct_export_pending)
         label = 'Exporting' if total == 1 else 'Exporting {}/{}'.format(index, total)
         self._task_begin('export', label)
-        self.status_lbl.setText(
-            'Exporting {}…'.format(os.path.basename(public_spec.path)))
+        self.status_lbl.setText('Exporting {}…'.format(os.path.basename(spec.path)))
+        renderer = None
+        files = self.info.sequence_files
+        if isinstance(self.player.cache, CompositeCache):
+            renderer, files = self.player.cache.render, []
+        self._direct_export_error = None
         try:
-            job = ExportJob(self.ffmpeg, self.info.path, self.info.sequence_files,
-                            self.info.width, self.info.height, staged_context,
-                            QtCore.QCoreApplication.instance())
+            job = ExportJob(self.ffmpeg, self.info.path, files,
+                            self.info.width, self.info.height, spec.to_context(),
+                            frame_renderer=renderer,
+                            parent=QtCore.QCoreApplication.instance())
             job.progress.connect(lambda v: self._task_update('export', v))
-            job.result.connect(self._on_direct_export_result)
             job.error.connect(self._on_direct_export_job_error)
-            job.finished.connect(self._on_direct_export_finished)
+            job.finished.connect(
+                lambda path=spec.path: self._on_direct_export_finished(path))
             job.finished.connect(job.deleteLater)
             self._export_job = job
             job.start()
         except Exception as exc:
             self._on_direct_export_error(str(exc))
 
-    def _on_direct_export_result(self):
-        if self._direct_export_active is not None:
-            self._direct_export_active.result = True
-
     def _on_direct_export_job_error(self, message):
-        if self._direct_export_active is not None:
-            self._direct_export_active.error = str(message)
+        self._direct_export_error = str(message)
 
-    def _cleanup_direct_stage(self, active):
-        if active is not None:
-            active.cleanup()
-
-    def _on_direct_export_finished(self):
-        active = self._direct_export_active
+    def _on_direct_export_finished(self, path):
         self._export_job = None
-        self._direct_export_active = None
-        if active is None:
-            return
         if self._closed:
-            self._cleanup_direct_stage(active)
             return
-        error = active.error
-        if not error and not active.result:
-            error = 'Export worker exited without a result.'
-        if not error:
-            try:
-                active.promote()
-            except Exception as exc:
-                error = str(exc)
-        if error:
-            self._cleanup_direct_stage(active)
-            self._on_direct_export_error(error)
+        if self._direct_export_error:
+            self._on_direct_export_error(self._direct_export_error)
             return
-        self._direct_export_done.append(active.public_spec.path)
+        self._direct_export_done.append(path)
         self._start_next_direct_export()
 
     def _on_direct_export_error(self, message):
         self._direct_export_failed = True
         self._direct_export_pending = []
-        self._cleanup_direct_stage(self._direct_export_active)
-        self._direct_export_active = None
         self._export_job = None
         self._task_end('export')
         self._set_enabled(True)
@@ -8778,7 +4625,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
     def _cancel_direct_export(self):
         job = self._export_job
-        if job is None or self._direct_export_active is None:
+        if job is None:
             return
         self._direct_export_cancelled = True
         self._direct_export_pending = []
@@ -8847,9 +4694,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     if not stopped:
                         self._shutdown_pending_jobs.append(job)
                     clean = clean and stopped
-                if not self._shutdown_pending_jobs and self._direct_export_active:
-                    self._cleanup_direct_stage(self._direct_export_active)
-                    self._direct_export_active = None
                 clean = bool(self.player.shutdown()) and clean
                 self._shutdown_clean = clean
                 if clean and type(self)._instance is self:
@@ -8887,19 +4731,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.mute_btn._click_timer.stop()
             self.volume_menu.close()
             self.draw_color_menu.close()
-            if self.color_dialog is not None:
-                self.color_dialog.close()
-            if self.scopes_dialog is not None:
-                self.scopes_dialog.shutdown()
-                self.scopes_dialog.close()
-                self.scopes_dialog = None
             # The playlist panel is embedded in the side panel; it tears down
             # with the window and needs no explicit close.
             self.waveform_job.cancel(wait=True)
-            if not self.record_waveform.shutdown(wait=True, timeout_ms=3000):
-                # QThread lifetime remains separately retained until it has
-                # finished; a closed Qt window must not destroy a live thread.
-                clean = False
             self.thumb_job.cancel(wait=True)
 
             tracking_job = self._tracking_job
@@ -8910,10 +4744,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
             export_job = self._export_job
             self._export_job = None
-            runner = self._export_runner
-            direct_job = bool(export_job is not None and (
-                runner is None or runner.active_job is not export_job))
-            if direct_job:
+            if export_job is not None:
                 self._direct_export_pending = []
                 self._direct_export_cancelled = True
                 for signal in (export_job.progress, export_job.result,
@@ -8922,26 +4753,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                         signal.disconnect()
                     except (RuntimeError, TypeError):
                         pass
-            if runner is not None:
-                # Keep the runner's finished/verification callbacks connected
-                # while cancellation drains. An interrupted export remains
-                # journalled; it must never be reported as successful simply
-                # because Maya closed its window.
-                runner.shutdown(cancel_active=True)
-            export_stopped = self._stop_thread(export_job, 3500)
-            if not export_stopped:
+                export_job.stop_now()
+            if not self._stop_thread(export_job, 3500):
                 self._shutdown_pending_jobs.append(export_job)
                 clean = False
-            elif runner is not None and runner.active_id is not None:
-                # A stopped QThread can still have a queued finished signal.
-                # Finalize the durable cancellation exactly once; the late
-                # signal sees no active task and becomes a no-op.
-                runner._finished(runner.active_id)
-            if direct_job and export_stopped:
-                self._cleanup_direct_stage(self._direct_export_active)
-                self._direct_export_active = None
-                if export_job is not None:
-                    export_job.deleteLater()
             if getattr(self, 'shotgrid_panel', None) is not None:
                 clean = bool(self.shotgrid_panel.shutdown()) and clean
             clean = bool(self.player.shutdown()) and clean

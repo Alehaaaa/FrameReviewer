@@ -5,8 +5,15 @@ from __future__ import absolute_import
 import os
 import re
 
-IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.tga', '.bmp', '.tif', '.tiff', '.exr')
-VIDEO_EXTS = ('.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v')
+IMAGE_EXTS = ('.jpg', '.jpeg', '.png', '.tga', '.bmp', '.tif', '.tiff', '.exr',
+              '.dpx', '.webp', '.gif')
+VIDEO_EXTS = ('.mp4', '.mov', '.mkv', '.webm', '.avi', '.m4v', '.mxf', '.mpg',
+              '.mpeg', '.ts', '.m2ts', '.wmv', '.flv', '.y4m')
+MEDIA_EXTS = IMAGE_EXTS + VIDEO_EXTS
+
+
+def is_media(path):
+    return os.path.splitext(path or '')[1].lower() in MEDIA_EXTS
 
 
 def clamp(value, low, high):

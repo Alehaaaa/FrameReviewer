@@ -98,15 +98,36 @@ class Player(QtCore.QObject):
             self.ffmpeg, self.frame_count, self.fps, info.width, info.height,
             files=files, movie=movie, budget_mb=self.cache_policy.cache_mb,
             decode_width=self.cache_policy.decode_width,
-            mode=self.cache_policy.cache_mode, parent=self)
+            mode=self.cache_policy.cache_mode,
+            missing_policy=getattr(info, 'missing_policy', 'black'), parent=self)
+        self._attach_cache()
+        if movie and info.has_audio and HAVE_MULTIMEDIA:
+            self._build_audio(info.path)
+        self.seek(0)
+        self.loaded.emit()
+
+    def load_frames_source(self, source, fps, frame_count, width, height, info=None):
+        """Play a prebuilt frame source (e.g. a playlist CompositeCache)."""
+        self.stop_all()
+        self.info = info
+        self.fps = max(0.001, float(fps))
+        self.frame_count = max(1, int(frame_count))
+        self.current_frame = 0
+        self.in_frame, self.out_frame = 0, self.frame_count - 1
+        self.surface.set_native_size(width, height)
+        self.surface.clear()
+        if hasattr(source, 'setParent'):
+            source.setParent(self)
+        self.cache = source
+        self._attach_cache()
+        self.seek(0)
+        self.loaded.emit()
+
+    def _attach_cache(self):
         self.cache.frameReady.connect(self._on_frame_ready)
         self.cache.changed.connect(self.cacheChanged)
         self.cache.failed.connect(self.errorText)
         self.cache.set_range(self.in_frame, self.out_frame, self.loop)
-        if movie and info.audio and HAVE_MULTIMEDIA:
-            self._build_audio(info.path)
-        self.seek(0)
-        self.loaded.emit()
 
     def _build_audio(self, path):
         try:
@@ -124,7 +145,7 @@ class Player(QtCore.QObject):
 
     # -- transport -------------------------------------------------------
     def play(self):
-        if self.info is None or self.playing:
+        if self.cache is None or self.playing:
             return
         self.direction = -1 if self.speed < 0 else 1
         if self.direction > 0 and self.current_frame >= self.out_frame:
@@ -147,7 +168,7 @@ class Player(QtCore.QObject):
         self.pause() if self.playing else self.play()
 
     def seek(self, frame):
-        if self.info is None:
+        if self.cache is None:
             return
         frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
         self.current_frame = frame
@@ -357,10 +378,14 @@ def display_files(info):
         return [info.path] if utils.is_image(info.path) else []
     numbers = list(getattr(info, 'frame_numbers', None) or [])
     existing = list(getattr(info, 'sequence_source_frames', None) or [])
+    policy = getattr(info, 'missing_policy', 'skip')
     if numbers and len(existing) == len(files) and len(numbers) > len(files):
         by_number, last, out = dict(zip(existing, files)), files[0], []
-        for number in numbers:          # holes hold the previous frame
-            last = by_number.get(number, last)
-            out.append(last)
+        for number in numbers:
+            path = by_number.get(number)
+            if path is None and policy == 'hold':
+                path = last             # hold repeats the previous frame
+            last = path or last
+            out.append(path)            # None: black/checker/error slate
         return out
     return files
