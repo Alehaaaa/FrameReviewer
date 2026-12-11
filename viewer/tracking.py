@@ -175,7 +175,8 @@ class TrackingJob(QtCore.QThread):
 
     def __init__(self, ffmpeg, path, seq_files, fps, start, end, crop,
                  flip_h, flip_v, parent=None, mode=1, frame_size=None,
-                 frame_numbers=None, existing_source_frames=None):
+                 frame_numbers=None, existing_source_frames=None,
+                 reference=None):
         QtCore.QThread.__init__(self, parent)
         self.ffmpeg = ffmpeg
         self.path = path
@@ -207,6 +208,10 @@ class TrackingJob(QtCore.QThread):
         self.start_frame = int(start)
         self.end_frame = int(end)
         self.crop = tuple(map(int, crop))
+        # Optional reference region (the anchor patch). Features are found
+        # there and its motion drives the crop, so the crop can frame more
+        # (or something else) than what is followed.
+        self.reference = (tuple(map(int, reference)) if reference else None)
         self.flip_h = bool(flip_h)
         self.flip_v = bool(flip_v)
         self.mode = int(mode)
@@ -378,6 +383,8 @@ class TrackingJob(QtCore.QThread):
             if w < 2 or h < 2:
                 raise ValueError('Draw a crop area before tracking.')
             base = _crop_corners(self.crop)
+            feature_base = (_crop_corners(self.reference) if self.reference
+                            else base)
             cumulative = np.eye(3, dtype=np.float64)
             smoothed = None
             previous = None
@@ -463,7 +470,8 @@ class TrackingJob(QtCore.QThread):
                     status_name)
                 detected_count = 0
                 if points is None or len(points) < 30 or index % 14 == 0:
-                    fresh = self._features(gray, current_quad, points)
+                    fresh = self._features(
+                        gray, _transformed_points(cumulative, feature_base), points)
                     if fresh is not None:
                         detected_count = len(fresh)
                         points = fresh if points is None or not len(points) else np.concatenate(
