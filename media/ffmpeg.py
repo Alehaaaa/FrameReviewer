@@ -284,8 +284,7 @@ class MediaInfo(object):
         return '{} · {} Hz'.format(layout, rate) if rate else layout
 
 
-def probe(ffprobe, qimage_reader, path, sequence_pattern=None,
-          exr_layer=None, exr_part=None):
+def probe(ffprobe, qimage_reader, path, sequence_pattern=None):
     """Return MediaInfo for a video or image sequence.
 
     qimage_reader is QtGui.QImageReader, passed in so this module stays Qt-free.
@@ -328,70 +327,6 @@ def probe(ffprobe, qimage_reader, path, sequence_pattern=None,
             frame_numbers = seq.frames if seq.frames else None
             declared = (seq.declared_frames if seq.declared_frames != seq.frames
                         else None)
-        # Keep ordinary image/PNG probes Qt-free on host Python. The EXR
-        # decoder imports Qt for pixmap conversion and is optional here.
-        if os.path.splitext(path)[1].lower() == '.exr':
-            from . import exr
-            header = exr.read_header(path, layer=exr_layer, part=exr_part)
-            if header is not None:
-                native_offset_verified = False
-                if not exr.available():
-                    window = header['data_window']
-                    if (window != (0, 0, header['width'], header['height']) or
-                            window != header['display_window']):
-                        # This signed-window path has NO FFmpeg inferred pixel
-                        # placement. A bounded native CPU scanline reader must
-                        # actually decode every original source sample, including
-                        # absolute Y chunks, before granting canvas ownership.
-                        # The header alone is insufficient evidence, and later
-                        # sequence frames must pass SequenceSource's independently
-                        # frozen displayWindow/PAR contract on each decode.
-                        native = exr.read_frame_payload(path)
-                        native_offset_verified = bool(
-                            native is not None and
-                            native.color_metadata.get(
-                                'exr_native_windows_verified') is True and
-                            tuple(native.geometry.data_window) ==
-                            tuple(header['data_window']) and
-                            tuple(native.geometry.display_window) ==
-                            tuple(header['display_window']) and
-                            (native.geometry.width, native.geometry.height) ==
-                            (header['width'], header['height']) and
-                            abs(float(native.geometry.pixel_aspect) -
-                                float(header['pixel_aspect_ratio'])) <= 1e-6)
-                        if not native_offset_verified:
-                            raise RuntimeError('EXR signed/offset native windows '
-                                               'require OpenEXR Python decoding '
-                                               'or independently verified bounded '
-                                               'CPU scanline placement; neither '
-                                               'proved this file: {}'.format(path))
-                metadata = {
-                    'file_size': os.path.getsize(path),
-                    'codec': 'exr', 'pixel_format': None,
-                    'pixel_aspect_ratio': header['pixel_aspect_ratio'],
-                    'data_window': header['data_window'],
-                    'display_window': header['display_window'],
-                    'exr_layer': header['layer'],
-                    'exr_part': header['part'],
-                    'exr_part_count': header['part_count'],
-                    'alpha_mode': header['alpha_mode'],
-                    'geometry_accuracy': header['geometry_accuracy'],
-                    'exr_header_verified': bool(exr.available() or
-                                                native_offset_verified),
-                    'exr_native_first_frame_verified': native_offset_verified,
-                }
-                return MediaInfo(path, header['width'], header['height'],
-                                 24.0, len(files), sequence_files=files,
-                                 frame_numbers=frame_numbers, metadata=metadata,
-                                 declared_frames=declared)
-            if exr.available():
-                raise RuntimeError('Unreadable, unsupported or ambiguous EXR '
-                                   '(select an explicit part/layer for decoding): '
-                                   '{}'.format(path))
-            # Without OpenEXR, an invalid/ambiguous EXR header is never
-            # evidence of a safely decodable first layer via FFmpeg.
-            raise RuntimeError('Unreadable, unsupported or ambiguous EXR '
-                               'header: {}'.format(path))
         reader = qimage_reader(path)
         size = reader.size()
         if size.isValid():

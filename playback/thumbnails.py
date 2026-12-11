@@ -24,7 +24,6 @@ import os
 
 from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import configure_process
-from ..media import exr
 
 
 def _default_concurrency():
@@ -118,16 +117,16 @@ class ThumbnailStripJob(QtCore.QObject):
     def _decode_scaled(self, path, height):
         """Decode one still at (approximately) ``height`` px, cheaply.
 
-        EXR goes through the dedicated reader; everything else uses a scaled
-        ``QImageReader`` decode so large plates are never fully materialized.
+        A scaled ``QImageReader`` decode keeps large plates from being fully
+        materialized; formats Qt cannot read (EXR, DPX) go through FFmpeg.
         """
-        if exr.is_exr(path):
-            pixmap = exr.read_pixmap(path, max(64, height * 3))
-            if pixmap is None or pixmap.isNull():
+        if not QtGui.QImageReader(path).canRead():
+            from .cache import ffmpeg_still
+            image = ffmpeg_still(self._ffmpeg, path)
+            if image is None or image.isNull():
                 return None
-            if pixmap.height() != height:
-                pixmap = pixmap.scaledToHeight(height, QtCore.Qt.SmoothTransformation)
-            return pixmap
+            return QtGui.QPixmap.fromImage(image).scaledToHeight(
+                height, QtCore.Qt.SmoothTransformation)
         reader = QtGui.QImageReader(path)
         size = reader.size()
         if size.isValid() and size.height() > height:

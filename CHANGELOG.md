@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- **Lean rewrite (same UI).** About 44.6k → 19k lines of Python.
+  - Export follows the original VideoCropper timing: the selected range is
+    trimmed on the input, retimed by playback speed and resampled to the
+    export rate. Written frames always equal
+    `round(count * fps / source_fps / speed)`, which fixes errors like
+    "Output has 119 frames, expected about 48".
+  - New playback cache in the style of OpenRV: one memory-bounded frame cache
+    (Off / Region / Look-Ahead), a single streaming FFmpeg decoder per movie,
+    parallel image reads for sequences, reverse playback, Realtime or
+    Play All Frames timing, and audio kept in sync.
+  - Playlist Sequence, Grid, Difference, A/B, Blend, Wipe, Split, Checker,
+    Over and Flicker run on the same cache and export through it.
+  - Drag and drop works anywhere in the window: movies, stills, a whole or
+    partial image sequence, several files (they go to the playlist) and
+    folders (with their subfolders' movies and sequences).
+  - Reference point for tracking is back (Track page, "Use reference point"):
+    drag it onto the detail to follow and the crop moves with it.
+  - Removed: color management (pipeline, OCIO, correction, scopes, pixel
+    inspector, EXR layer selection), audio management (track selection,
+    external audio, delay, routing, record audio), the managed export queue,
+    EDL/OTIO interchange, ShotGrid publishing and review records. ShotGrid
+    browsing and loading stay.
+
 - **New connected production reliability increment (verification below):**
   Maya Session reopening now reconstructs saved record-timeline OCCURRENCES,
   not just the unique Playlist Source rows. Two differently trimmed cuts of

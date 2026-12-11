@@ -6,8 +6,10 @@ on:
 
 jobs:
   compile:
-    runs-on: ubuntu-latest
+    # Python 3.9 (Maya 2023) is no longer built for the newest ubuntu-latest image.
+    runs-on: ubuntu-22.04
     strategy:
+      fail-fast: false
       matrix:
         python-version: ['3.9', '3.11', '3.12']
     steps:

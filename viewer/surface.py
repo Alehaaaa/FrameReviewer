@@ -16,7 +16,6 @@ import math
 from ..core.qtcompat import QtCore, QtGui, QtWidgets, Signal
 from .. import style
 from ..core import utils
-from . import color
 from .geometry import ViewGeometry
 from ..notes import model as note_model
 from ..notes.tool_registry import TOOL_BY_ID
@@ -46,10 +45,71 @@ class _InlineTextItem(QtWidgets.QGraphicsTextItem):
         QtWidgets.QGraphicsTextItem.keyPressEvent(self, event)
 
 
+class _AnchorItem(QtWidgets.QGraphicsItem):
+    """Draggable reference point that tracking follows (from VideoCropper).
+
+    It defaults to the crop centre but can sit anywhere, even outside the
+    crop, so the crop can frame more than what is actually tracked. Gold
+    while only placed, grey once a track has been computed from it.
+    """
+    RADIUS = 7
+    HIT = 14
+
+    def __init__(self):
+        super().__init__()
+        self.setZValue(40)
+        self.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self.tracked = False
+
+    def boundingRect(self):
+        r = self.RADIUS * 3.2
+        return QtCore.QRectF(-r, -r, r * 2, r * 2)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QtGui.QPainter.Antialiasing)
+        r = self.RADIUS
+        fill = QtGui.QColor(128, 128, 134) if self.tracked else QtGui.QColor(214, 142, 66)
+        glow = QtGui.QColor(170, 170, 176, 80) if self.tracked else QtGui.QColor(240, 201, 141, 80)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(glow)
+        painter.drawEllipse(QtCore.QPointF(0, 0), r * 1.7, r * 1.7)
+        painter.setPen(QtGui.QPen(QtGui.QColor(20, 14, 8, 220), 1.4))
+        for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            painter.drawLine(QtCore.QPointF(dx * r * 1.3, dy * r * 1.3),
+                             QtCore.QPointF(dx * r * 2.2, dy * r * 2.2))
+        painter.setPen(QtGui.QPen(QtGui.QColor(26, 18, 10), 1.5))
+        painter.setBrush(fill)
+        painter.drawEllipse(QtCore.QPointF(0, 0), r, r)
+        painter.setPen(QtCore.Qt.NoPen)
+        painter.setBrush(QtGui.QColor(245, 210, 160) if not self.tracked
+                         else QtGui.QColor(196, 196, 202))
+        painter.drawEllipse(QtCore.QPointF(0, 0), r * .4, r * .4)
+
+
+DROP_EXTS = ('.frsession', '.json')
+
+
+def dropped_paths(event):
+    """Local media files, folders, sessions and notes carried by a drag."""
+    mime = event.mimeData()
+    if not mime.hasUrls():
+        return []
+    paths = []
+    for url in mime.urls():
+        path = url.toLocalFile()
+        if not path:
+            continue
+        if (os.path.isdir(path) or utils.is_media(path) or
+                os.path.splitext(path)[1].lower() in DROP_EXTS):
+            paths.append(path)
+    return paths
+
+
 class PlaybackSurface(QtWidgets.QGraphicsView):
     cropChanged = Signal(object)        # QRectF in native pixels, or None
     scrubRequested = Signal(int)        # +/- frame delta from the wheel
-    mediaDropped = Signal(str)          # path dropped onto the viewport
+    mediaDropped = Signal(object)       # local paths dropped onto the viewport
     importRequested = Signal()          # placeholder button clicked
     drawingChanged = Signal(int)        # number of strokes on the current frame
     annotationFramesChanged = Signal(object)
@@ -57,10 +117,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
     tabletPressureChanged = Signal(float)
     edited = Signal(int)                # a committed drawing change, on this frame
     selectionChanged = Signal(object)   # stable IDs for selected shapes
-    pixelHovered = Signal(object)       # source/display pixel details or None
-    pixelProbesChanged = Signal(object)  # A/B locked measurements, never review edits
-    pixelMagnifierChanged = Signal(object)  # read-only QImage/native sample dict, or None
-    displayColorStatusChanged = Signal(str)  # OCIO or explicit unmanaged fallback
+    anchorChanged = Signal(object)      # reference point as (fx, fy) of the crop
 
     def __init__(self, parent=None):
         QtWidgets.QGraphicsView.__init__(self, parent)
@@ -186,33 +243,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._shape_constrain = False
         self._tablet_active = False
         self._composition_mode = 'off'
-        self._source_pixmap = None          # ungraded frame, for re-grading
-        self._precision_payload = None     # immutable source HDR, if available
-        self._expected_precision_identity = None
-        self._color_pipeline_state = None  # optional source/working/display config
-        self._display_color_status = ''
-        self._pixel_inspection = True
-        self._inspection_image = None
-        self._last_inspection_uv = None
-        # Magnifier is view-only; never retain decoder pixels across frames.
-        self._magnifier_enabled = False
-        self._magnifier_scale = 12
-        self._magnifier_radius = 4
-        self._magnifier_hover_uv = None
-        self._magnifier_generation = 0
-        self._magnifier_unavailable = False
-        self._pixel_probes = {}            # displayed-item normalized A/B coordinates
-        self._pixel_probe_markers = {}
-        for slot, tint in (('A', '#ffd166'), ('B', '#70cfff')):
-            marker = QtWidgets.QGraphicsSimpleTextItem(slot)
-            marker.setBrush(QtGui.QColor(tint))
-            marker.setZValue(45)
-            marker.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations, True)
-            marker.setAcceptedMouseButtons(QtCore.Qt.NoButton)
-            self.scene().addItem(marker)
-            marker.hide()
-            self._pixel_probe_markers[slot] = marker
-        self._color_params = None           # active display color correction
         self._guides = QtWidgets.QGraphicsItemGroup()
         self._guides.setZValue(8)
         self.scene().addItem(self._guides)
@@ -228,6 +258,21 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._eraser_cursor.setBrush(QtGui.QColor(255, 255, 255, 36))
         self._eraser_cursor.hide()
         self.scene().addItem(self._eraser_cursor)
+
+        # Tracking reference point, stored as a fraction of the crop rect.
+        self._anchor_enabled = False
+        self._anchor_fraction = (0.5, 0.5)
+        self._anchor = _AnchorItem()
+        self.scene().addItem(self._anchor)
+        self._anchor.hide()
+        self._anchor_line = QtWidgets.QGraphicsLineItem()
+        line_pen = QtGui.QPen(QtGui.QColor(240, 201, 141, 165))
+        line_pen.setStyle(QtCore.Qt.DashLine)
+        line_pen.setCosmetic(True)
+        self._anchor_line.setPen(line_pen)
+        self._anchor_line.setZValue(39)
+        self.scene().addItem(self._anchor_line)
+        self._anchor_line.hide()
 
         self._placeholder = self._build_placeholder()
 
@@ -283,33 +328,22 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
                                (self.height() - size.height()) // 2)
 
     # -- drag and drop ----------------------------------------------------
-    def _dropped_path(self, event):
-        mime = event.mimeData()
-        if not mime.hasUrls():
-            return None
-        for url in mime.urls():
-            path = url.toLocalFile()
-            if path and os.path.splitext(path)[1].lower() in (utils.IMAGE_EXTS + utils.VIDEO_EXTS):
-                return path
-        return None
-
     def dragEnterEvent(self, event):
-        event.acceptProposedAction() if self._dropped_path(event) else event.ignore()
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
 
     def dragMoveEvent(self, event):
-        event.acceptProposedAction() if self._dropped_path(event) else event.ignore()
+        event.acceptProposedAction() if dropped_paths(event) else event.ignore()
 
     def dropEvent(self, event):
-        path = self._dropped_path(event)
-        if path:
+        paths = dropped_paths(event)
+        if paths:
             event.acceptProposedAction()
-            self.mediaDropped.emit(path)
+            self.mediaDropped.emit(paths)
         else:
             event.ignore()
 
     # -- media geometry / display ----------------------------------------
     def set_native_size(self, width, height):
-        self._invalidate_pixel_magnifier()
         self._stabilization_shift = None
         self._stabilization_origin = None
         self._native = QtCore.QSizeF(width, height)
@@ -376,14 +410,12 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
                              par, rotation)
         if model == self._image_geometry:
             return
-        self._invalidate_pixel_magnifier()
         self._image_geometry = model
         self._drag = None
         self._selection_drag = None
         self._selection_marquee.hide()
         self._eraser_cursor.hide()
         self._fit()
-        self._refresh_pixel_probes()
 
     def image_geometry(self):
         """Immutable dimensions, PAR and rotation of the primary Qt view."""
@@ -429,416 +461,13 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         """Show a pixmap (live frame or poster still), scaled+flipped to native."""
         if pixmap is None or pixmap.isNull():
             return
-        self._invalidate_pixel_magnifier()
-        self._magnifier_unavailable = False
         # A new 8-bit movie or a seek that presented different media must
         # never retain an EXR sample from the preceding displayed frame.
-        self._precision_payload = None
-        self._expected_precision_identity = None
-        self._source_pixmap = pixmap
-        self._inspection_image = None
-        self._set_display_color_status('')
-        self.frame_item.setPixmap(self._graded(pixmap))
-        self._apply_frame_transform()
-        self._emit_pixel_magnifier()
-
-    def set_unavailable_frame(self, source_frame, reason):
-        """Show a decoder failure without clearing crop, notes or layer state.
-
-        This is deliberately distinct from an intentional missing-frame
-        placeholder. No false precision sample survives a failed decode.
-        """
-        self._invalidate_pixel_magnifier()
-        self._magnifier_unavailable = True
-        width = max(1, int(self._native.width()))
-        height = max(1, int(self._native.height()))
-        scale = min(1.0, 960.0 / max(width, height))
-        width, height = max(1, int(width * scale)), max(1, int(height * scale))
-        pixmap = QtGui.QPixmap(width, height)
-        pixmap.fill(QtGui.QColor('#191e24'))
-        painter = QtGui.QPainter(pixmap)
-        try:
-            painter.fillRect(0, 0, width, max(4, height // 14),
-                             QtGui.QColor('#b34949'))
-            painter.setPen(QtGui.QColor('#f0dcdc'))
-            painter.drawText(0, 0, width, height,
-                             QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap,
-                             'DECODE FAILURE\nSource frame {}'.format(source_frame))
-        finally:
-            painter.end()
-        self._source_pixmap = None
-        self._precision_payload = None
-        self._expected_precision_identity = None
-        self._inspection_image = None
         self.frame_item.setPixmap(pixmap)
-        self._set_display_color_status('Decode failure: {}'.format(reason))
         self._apply_frame_transform()
-
-    def set_precision_payload(self, payload):
-        """Present display pixels derived from the owned HDR frame already loaded.
-
-        Called on the GUI thread after set_display() by the active decoder.
-        The source payload remains immutable for native pixel inspection. The
-        QGraphicsPixmapItem is an SDR monitor QPixmap transformed at full float
-        precision before display encoding, with an explicit color status.
-        """
-        if payload is None:
-            self._invalidate_pixel_magnifier()
-            self._precision_payload = None
-            if self._source_pixmap is not None and not self._source_pixmap.isNull():
-                self.frame_item.setPixmap(self._graded(self._source_pixmap))
-                self._inspection_image = None
-                self._apply_frame_transform()
-            self._set_display_color_status('')
-            return
-        from ..core.frame_payload import FramePayload
-        if not isinstance(payload, FramePayload):
-            raise TypeError('Expected an owned FramePayload.')
-        if self.frame_item.pixmap().isNull():
-            raise ValueError('Present a decoded frame before its precision payload.')
-        expected = self._expected_precision_identity
-        if expected is not None:
-            source_id, frame, generation = expected
-            if (payload.source_id != source_id or payload.source_frame != frame or
-                    (generation is not None and payload.generation != generation)):
-                self._set_display_color_status(
-                    'Rejected stale precision payload: expected {} frame {}'.format(
-                        source_id, frame))
-                return
-        self._precision_payload = payload
-        self._present_precision()
-
-    def expect_precision_identity(self, source_id, source_frame, generation=None):
-        """Optional guard for frame identity after set_display(), before payload.
-
-        A producer with a stable source ID and actual source-frame mapping can
-        reject a late payload from a previous seek/relink without requiring a
-        changed set_precision_payload signature. set_display resets this guard.
-        """
-        self._expected_precision_identity = (str(source_id), int(source_frame),
-                                             None if generation is None else int(generation))
-
-    def _set_display_color_status(self, status):
-        status = str(status or '')
-        if status != self._display_color_status:
-            self._display_color_status = status
-            self.frame_item.setToolTip(status)
-            self.displayColorStatusChanged.emit(status)
-
-    def display_color_status(self):
-        """The active display-transform label for an inspector or status bar."""
-        return self._display_color_status
-
-    def set_color_pipeline_state(self, state):
-        """Opt in to managed OCIO input/working/display transforms in the viewer.
-
-        Pass ColorPipelineState, a serializable dict, or None (unmanaged EXR
-        linear -> sRGB). Invalid/unsupported configs are labelled on fallback.
-        This never changes the source pixels, source cache, or legacy movies.
-        """
-        self._color_pipeline_state = state
-        if self._precision_payload is not None:
-            self._present_precision()
-
-    def _present_precision(self):
-        payload, source = self._precision_payload, self._source_pixmap
-        if payload is None or source is None or source.isNull():
-            return
-        try:
-            image, status = color.precision_display_image(
-                payload, self._color_pipeline_state, self._color_params,
-                target_size=(source.width(), source.height()))
-            pixmap = QtGui.QPixmap.fromImage(image)
-            if pixmap.isNull():
-                raise RuntimeError('Precision display QPixmap was empty.')
-        except (RuntimeError, TypeError, ValueError, ImportError, MemoryError) as exc:
-            # Keep the already decoded frame available even on an absent Qt/OCIO
-            # dependency; never label that 8-bit fallback as precision-derived.
-            pixmap = self._graded(source)
-            status = '8-bit fallback: HDR presentation failed ({})'.format(exc)
-        self.frame_item.setPixmap(pixmap)
-        self._inspection_image = None
-        self._invalidate_pixel_magnifier()
-        self._set_display_color_status(status)
-        self._apply_frame_transform()
-        self._emit_pixel_magnifier()
-
-    def set_color_correction(self, params):
-        """Apply a non-destructive display grade (dict), or None to disable."""
-        self._color_params = dict(params) if params else None
-        if self._precision_payload is not None:
-            self._present_precision()
-            return
-        if self._source_pixmap is not None and not self._source_pixmap.isNull():
-            self.frame_item.setPixmap(self._graded(self._source_pixmap))
-            self._inspection_image = None
-            self._invalidate_pixel_magnifier()
-            self._refresh_pixel_probes()
-
-    def set_pixel_inspection(self, enabled):
-        self._pixel_inspection = bool(enabled)
-        if not enabled:
-            self.pixelHovered.emit(None)
-
-    # -- read-only native-pixel magnifier --------------------------------
-    def set_pixel_magnifier(self, enabled, scale=12, radius=4):
-        """Configure an inspection-only QImage signal, no QGraphics overlay.
-
-        Supported scale 8/12/16 and radius 4/5: 9x9 or 11x11 source samples.
-        No save, review edit, GPU use or mouse event interception.
-        """
-        from .pixel_magnifier import SCALES, RADII
-        if (type(scale) is not int or scale not in SCALES or
-                type(radius) is not int or radius not in RADII):
-            raise ValueError('Magnifier zoom must be 8/12/16, radius 4/5.')
-        self._magnifier_enabled = bool(enabled)
-        self._magnifier_scale = scale
-        self._magnifier_radius = radius
-        self._invalidate_pixel_magnifier(clear_hover=not enabled)
-        if enabled:
-            self._emit_pixel_magnifier()
-
-    def _invalidate_pixel_magnifier(self, clear_hover=False):
-        self._magnifier_generation += 1
-        if clear_hover:
-            self._magnifier_hover_uv = None
-        self.pixelMagnifierChanged.emit(None)
-
-    def _pixel_magnifier_uv(self, viewport_point=None, slot=None):
-        """Viewport to current frame-item UV; A/B uses existing pinned UV."""
-        if slot is not None and slot not in ('A', 'B'):
-            raise ValueError('Magnifier slot must be A or B.')
-        if slot is not None:
-            return self._pixel_probes.get(slot)
-        if viewport_point is None:
-            return (self._magnifier_hover_uv or self._last_inspection_uv or
-                    (0.5, 0.5))
-        image = self.frame_item.pixmap()
-        if image.isNull():
-            return None
-        viewport = QtCore.QPointF(viewport_point)
-        if not math.isfinite(viewport.x()) or not math.isfinite(viewport.y()):
-            return None
-        # PySide2 QGraphicsView.mapToScene accepts QPoint/int,int but NOT
-        # QPointF. Inverting its actual viewport matrix preserves fractional
-        # pixel centres at high zoom, PAR, quarter-turn and panning.
-        inverse, invertible = self.viewportTransform().inverted()
-        if not invertible:
-            return None
-        item = self.frame_item.mapFromScene(inverse.map(viewport))
-        uv = (item.x() / image.width(), item.y() / image.height())
-        return uv if all(0 <= v < 1 for v in uv) else None
-
-    def pixel_magnifier_state(self, viewport_point=None, slot=None):
-        """Current grid+native sample with generation fence, or None.
-
-        Never sample decode-error artwork; EXR display-window padding stays
-        display-only. A source_rgba key is included ONLY when the current
-        precision payload truly contains that original measured sample.
-        """
-        if not self._magnifier_enabled or self._magnifier_unavailable:
-            return None
-        pixmap = self.frame_item.pixmap()
-        if pixmap.isNull():
-            return None
-        generation = self._magnifier_generation
-        uv = self._pixel_magnifier_uv(viewport_point, slot)
-        if uv is None or not all(0 <= value < 1 for value in uv):
-            return None
-        px = min(pixmap.width() - 1, int(uv[0] * pixmap.width()))
-        py = min(pixmap.height() - 1, int(uv[1] * pixmap.height()))
-        source = self._sample_at_uv(uv)
-        if source is None:
-            return None
-        from .pixel_magnifier import render_magnifier
-        presented = self._inspection_image
-        if presented is None or presented.isNull():
-            presented = pixmap.toImage()
-        grid = render_magnifier(
-            presented, px, py, self._magnifier_scale, self._magnifier_radius,
-            self._image_geometry.rotation, self._flip_h, self._flip_v)
-        if generation != self._magnifier_generation:
-            return None
-        sample = dict(source)
-        sample['native_available'] = 'source_rgba' in sample
-        sample['native_status'] = (
-            'exr_padding' if sample.get('exr_padding') else
-            'native' if sample['native_available'] else 'display_only')
-        # SampleService preserves scientific stage/dtype and returns normalized
-        # floating inspection values for integer payloads. Also expose actual
-        # immutable stored channel integers (or native float/half values)
-        # under a distinct key; never confuse them with display RGBA8.
-        if sample['native_available'] and self._precision_payload is not None:
-            original = self._precision_payload.pixels
-            sx, sy = sample['source_x'], sample['source_y']
-            raw = original[sy, sx]
-            if getattr(raw, 'ndim', 0):
-                sample['native_storage_rgba'] = tuple(
-                    int(v) if original.dtype.kind in 'ui' else float(v)
-                    for v in raw.tolist())
-            else:
-                value = raw.item()
-                sample['native_storage_rgba'] = (
-                    int(value) if original.dtype.kind in 'ui' else float(value),)
-        sample['display_color_status'] = self._display_color_status
-        return {'image': grid, 'sample': sample, 'center': (px, py),
-                'scale': self._magnifier_scale, 'radius': self._magnifier_radius,
-                'generation': generation, 'slot': slot}
-
-    def pixel_magnifier_image(self, viewport_point=None, slot=None):
-        """Detached 9x9/11x11 nearest-QImage grid, or None."""
-        result = self.pixel_magnifier_state(viewport_point, slot)
-        return result['image'] if result is not None else None
-
-    def pixel_magnifier_sample(self, viewport_point=None, slot=None):
-        """Display and original precision readout from current frame, or None."""
-        result = self.pixel_magnifier_state(viewport_point, slot)
-        return result['sample'] if result is not None else None
-
-    def _emit_pixel_magnifier(self, viewport_point=None):
-        if not self._magnifier_enabled:
-            return
-        if viewport_point is not None:
-            self._magnifier_hover_uv = self._pixel_magnifier_uv(viewport_point)
-        self.pixelMagnifierChanged.emit(self.pixel_magnifier_state())
-
-    def set_pixel_probe(self, slot, viewport_point=None):
-        """Pin a live sample to the displayed image, not a stale frame buffer.
-
-        Uses the last hovered image pixel (or the centre before first hover).
-        Coordinates are image-normalized, so zoom, pan, flipped display and
-        resolution changes never accidentally bind a probe to a viewport pixel.
-        This is inspection state, deliberately separate from review/autosave.
-        """
-        if slot not in ('A', 'B'):
-            raise ValueError('Pixel probe must be A or B.')
-        pixmap = self.frame_item.pixmap()
-        if pixmap.isNull():
-            return False
-        if viewport_point is not None:
-            point = self.frame_item.mapFromScene(self.mapToScene(viewport_point))
-            uv = ((point.x() / pixmap.width()), (point.y() / pixmap.height()))
-            if not all(0 <= value < 1 for value in uv):
-                return False
-        else:
-            uv = self._last_inspection_uv or (0.5, 0.5)
-        self._pixel_probes[slot] = tuple(uv)
-        self._refresh_pixel_probes()
-        return True
-
-    def clear_pixel_probes(self):
-        self._pixel_probes.clear()
-        self._last_inspection_uv = None
-        for marker in self._pixel_probe_markers.values():
-            marker.hide()
-        self.pixelProbesChanged.emit({})
-
-    def pixel_probes(self):
-        """Return current A/B readouts; never cached values from older media."""
-        return {slot: self._sample_at_uv(uv) for slot, uv in self._pixel_probes.items()}
-
-    def _refresh_pixel_probes(self):
-        image = self.frame_item.pixmap()
-        samples = {}
-        for slot, marker in self._pixel_probe_markers.items():
-            uv = self._pixel_probes.get(slot)
-            marker.setVisible(uv is not None and not image.isNull())
-            if uv is None or image.isNull():
-                continue
-            scene_point = self.frame_item.mapToScene(QtCore.QPointF(
-                uv[0] * image.width(), uv[1] * image.height()))
-            marker.setPos(scene_point)
-            samples[slot] = self._sample_at_uv(uv)
-        self.pixelProbesChanged.emit(samples)
-
-    def _sample_at_uv(self, uv):
-        pixmap = self.frame_item.pixmap()
-        if pixmap.isNull():
-            return None
-        if self._inspection_image is None:
-            self._inspection_image = pixmap.toImage()
-        image = self._inspection_image
-        if image.isNull():
-            return None
-        px = min(image.width() - 1, max(0, int(uv[0] * image.width())))
-        py = min(image.height() - 1, max(0, int(uv[1] * image.height())))
-        scene_point = self.frame_item.mapToScene(QtCore.QPointF(px + 0.5, py + 0.5))
-        value = image.pixelColor(px, py)
-        sample = {'source_x': px, 'source_y': py,
-                  'display_pixel_x': px, 'display_pixel_y': py,
-                  'display_x': int(scene_point.x()),
-                  'display_y': int(scene_point.y()),
-                  'r': value.red(), 'g': value.green(),
-                  'b': value.blue(), 'a': value.alpha(),
-                  'stage': 'Display (8-bit)', 'frame': self._current_frame}
-        physical = self.scene_to_display(scene_point)
-        sample.update(geometry_display_x=physical.x(),
-                      geometry_display_y=physical.y())
-        payload = self._precision_payload
-        if payload is not None:
-            from .sampling import SampleService
-            sx = min(payload.geometry.width - 1, int(
-                px * payload.geometry.width / image.width()))
-            sy = min(payload.geometry.height - 1, int(
-                py * payload.geometry.height / image.height()))
-            if payload.color_metadata.get('exr_canvas_rectified'):
-                from ..media.window_geometry import DisplayCanvasPlacement
-                placement = DisplayCanvasPlacement.from_geometry(payload.geometry)
-                absolute = placement.canvas_to_exr(sx, sy)
-                sample.update(
-                    exr_absolute_x=int(absolute[0]),
-                    exr_absolute_y=int(absolute[1]),
-                    exr_canvas_origin=placement.display_window[:2],
-                    exr_padding=placement.canvas_sample_to_data(sx, sy) is None)
-                if sample['exr_padding']:
-                    # Canvas zero/alpha padding is a deliberate valid display
-                    # pixel but not a measured source sample. Never claim HDR
-                    # precision from a region where the EXR has no data pixels.
-                    return sample
-            precision = SampleService().sample(payload, sx, sy)
-            sample.update(source_x=precision.x, source_y=precision.y,
-                          source_rgba=precision.rgba,
-                          source_stage=precision.stage,
-                          source_dtype=precision.dtype,
-                          source_alpha_mode=precision.alpha_mode,
-                          source_frame=precision.source_frame,
-                          source_id=precision.source_id,
-                          source_luminance=precision.luminance)
-        return sample
-
-    def inspect_point(self, viewport_point):
-        """Sample display pixels through the actual flipped/zoomed item matrix.
-
-        Displays post-grade RGBA; native scene/source coordinates are reported
-        independently. Sampling the QImage avoids mutable decoder buffers and
-        GL readbacks while a source-precision inspection path is phased in.
-        """
-        if not self._pixel_inspection or self.frame_item.pixmap().isNull():
-            return None
-        scene_point = self.mapToScene(viewport_point)
-        item_point = self.frame_item.mapFromScene(scene_point)
-        pixmap = self.frame_item.pixmap()
-        uv = (item_point.x() / pixmap.width(), item_point.y() / pixmap.height())
-        if not all(0 <= value < 1 for value in uv):
-            return None
-        self._last_inspection_uv = uv
-        return self._sample_at_uv(uv)
-
-    def _graded(self, pixmap):
-        if not self._color_params:
-            return pixmap
-        return color.grade_pixmap(pixmap, self._color_params)
 
     def clear(self):
-        self._invalidate_pixel_magnifier(clear_hover=True)
-        self._magnifier_unavailable = True
-        self._source_pixmap = None
-        self._precision_payload = None
-        self._expected_precision_identity = None
-        self._inspection_image = None
-        self._set_display_color_status('')
         self.frame_item.setPixmap(QtGui.QPixmap())
-        self.clear_pixel_probes()
         self.set_tracked_quad(None)
         self.set_crop(None)
         self.clear_drawings()
@@ -901,8 +530,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             self.annotationFramesChanged.emit(self.annotation_frame_colors())
         self._flip_h, self._flip_v = flip_h, flip_v
         self._apply_frame_transform()
-        if change_h or change_v:
-            self._invalidate_pixel_magnifier()
 
     def _apply_frame_transform(self):
         """Map the pixmap onto the native rect, mirrored as needed. The crop
@@ -921,7 +548,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             transform.scale(1, -1)
         transform.scale(sx, sy)
         self.frame_item.setTransform(transform)
-        self._refresh_pixel_probes()
 
     # -- crop rectangle (native pixels) -----------------------------------
     def crop(self):
@@ -931,12 +557,18 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         return (int(round(rect.x())), int(round(rect.y())),
                 int(round(rect.width())), int(round(rect.height())))
 
-    def set_crop(self, rect, notify=True):
-        """rect is (x, y, w, h) in native pixels, a QRectF, or None."""
+    def set_crop(self, rect, notify=True, follow_anchor=False):
+        """rect is (x, y, w, h) in native pixels, a QRectF, or None.
+
+        Manual crop edits leave the reference point where it is; tracked
+        updates (``follow_anchor``) carry it along with the crop.
+        """
+        previous = self._crop.rect() if self._has_crop else None
         bounds = QtCore.QRectF(0, 0, self._native.width(), self._native.height())
         if rect is None or bounds.isEmpty():
             self._has_crop = False
             self._crop.hide()
+            self._place_anchor()
             self.set_tracked_quad(None)
             if notify:
                 self.cropChanged.emit(None)
@@ -948,18 +580,85 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         if rect.width() < 2 or rect.height() < 2:
             self._has_crop = False
             self._crop.hide()
+            self._place_anchor()
             if notify:
                 self.cropChanged.emit(None)
             return
         self._has_crop = True
         self._crop.setRect(rect)
         self._crop.setVisible(not self._crop_hidden)
+        if previous is not None and not follow_anchor and self._anchor_enabled:
+            self._keep_anchor(previous, rect)
+        self._place_anchor()
         if notify:
             self.cropChanged.emit(QtCore.QRectF(rect))
+
+    # -- tracking reference point -----------------------------------------
+    def set_anchor_enabled(self, enabled):
+        self._anchor_enabled = bool(enabled)
+        self._place_anchor()
+
+    def anchor_enabled(self):
+        return self._anchor_enabled
+
+    def anchor_fraction(self):
+        return self._anchor_fraction
+
+    def set_anchor_fraction(self, fraction):
+        fx, fy = fraction if fraction else (0.5, 0.5)
+        self._anchor_fraction = (float(fx), float(fy))
+        self._place_anchor()
+
+    def set_anchor_tracked(self, tracked):
+        self._anchor.tracked = bool(tracked)
+        self._anchor.update()
+
+    def anchor_point(self):
+        """Reference point in native pixels, or None without crop/anchor."""
+        if not (self._anchor_enabled and self._has_crop):
+            return None
+        rect = self._crop.rect()
+        return (rect.left() + self._anchor_fraction[0] * rect.width(),
+                rect.top() + self._anchor_fraction[1] * rect.height())
+
+    def _keep_anchor(self, old, new):
+        """Re-express a fixed anchor position relative to an edited crop."""
+        if new.width() <= 0 or new.height() <= 0:
+            return
+        x = old.left() + self._anchor_fraction[0] * old.width()
+        y = old.top() + self._anchor_fraction[1] * old.height()
+        self._anchor_fraction = ((x - new.left()) / new.width(),
+                                 (y - new.top()) / new.height())
+
+    def _place_anchor(self):
+        point = self.anchor_point()
+        visible = point is not None and not self._crop_hidden
+        self._anchor.setVisible(visible)
+        self._anchor_line.setVisible(visible)
+        if visible:
+            self._anchor.setPos(QtCore.QPointF(*point))
+            center = self._crop.rect().center()
+            self._anchor_line.setLine(center.x(), center.y(), point[0], point[1])
+
+    def _anchor_hit(self, view_pos):
+        if not self._anchor.isVisible():
+            return False
+        delta = view_pos - self.mapFromScene(self._anchor.pos())
+        return delta.x() ** 2 + delta.y() ** 2 <= _AnchorItem.HIT ** 2
+
+    def _drag_anchor(self, scene_point):
+        rect = self._crop.rect()
+        if rect.width() > 0 and rect.height() > 0:
+            self._anchor_fraction = ((scene_point.x() - rect.left()) / rect.width(),
+                                     (scene_point.y() - rect.top()) / rect.height())
+            self._anchor.tracked = False
+            self._place_anchor()
+            self.anchorChanged.emit(self._anchor_fraction)
 
     def set_crop_visible(self, visible):
         self._crop_hidden = not visible
         self._crop.setVisible(visible and self._has_crop)
+        self._place_anchor()
         self._tracked_quad.setVisible(visible and len(self._tracked_quad.polygon()) == 4)
 
     def set_tracked_quad(self, points_or_none):
@@ -1041,7 +740,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         if int(frame) != self._current_frame and self._text_editor is not None:
             self._finish_text_edit(True)
         if int(frame) != self._current_frame:
-            self._invalidate_pixel_magnifier()
             self._selected_strokes.clear()
             self._selection_key = -1
             self._selection_drag = None
@@ -2256,6 +1954,11 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             event.accept()
             return
         if (event.button() == QtCore.Qt.LeftButton and self._tool == 'crop'
+                and self._anchor_hit(event.pos())):
+            self._drag = ('anchor', None, None)
+            event.accept()
+            return
+        if (event.button() == QtCore.Qt.LeftButton and self._tool == 'crop'
                 and not self._native.isEmpty()):
             point = self.mapToScene(event.pos())
             current = self._crop.rect() if self._has_crop else None
@@ -2269,9 +1972,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         QtWidgets.QGraphicsView.mousePressEvent(self, event)
 
     def mouseMoveEvent(self, event):
-        if self._pixel_inspection:
-            self.pixelHovered.emit(self.inspect_point(event.pos()))
-        self._emit_pixel_magnifier(event.pos())
         if self._tablet_active:
             event.accept()
             return
@@ -2302,7 +2002,9 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         if self._drag:
             kind, start, original = self._drag
             point = self.mapToScene(event.pos())
-            if kind == 'move':
+            if kind == 'anchor':
+                self._drag_anchor(point)
+            elif kind == 'move':
                 bounds = self.sceneRect()
                 moved = QtCore.QRectF(original)
                 moved.translate(point - start)
@@ -2344,9 +2046,6 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
 
     def leaveEvent(self, event):
         self._eraser_cursor.hide()
-        self._magnifier_hover_uv = None
-        if self._magnifier_enabled:
-            self.pixelMagnifierChanged.emit(None)
         QtWidgets.QGraphicsView.leaveEvent(self, event)
 
     def _tablet_position(self, event):
