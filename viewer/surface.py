@@ -87,6 +87,32 @@ class _AnchorItem(QtWidgets.QGraphicsItem):
         painter.drawEllipse(QtCore.QPointF(0, 0), r * .4, r * .4)
 
 
+class _ArtistTrackHandle(QtWidgets.QGraphicsItem):
+    """A numbered placement target that stays the same size at every zoom."""
+    def __init__(self, number):
+        super(_ArtistTrackHandle, self).__init__()
+        self.number = str(number)
+        self.setFlag(QtWidgets.QGraphicsItem.ItemIgnoresTransformations, True)
+        self.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self.setToolTip('Drag tracking point ' + self.number)
+        self.setZValue(120)
+
+    def boundingRect(self):
+        return QtCore.QRectF(-11, -11, 22, 22)
+
+    def paint(self, painter, option, widget=None):
+        painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
+        painter.setPen(QtGui.QPen(QtGui.QColor('#f6c871'), 1.5))
+        painter.setBrush(QtGui.QColor(28, 23, 16, 220))
+        painter.drawEllipse(QtCore.QRectF(-8, -8, 16, 16))
+        font = painter.font()
+        font.setPixelSize(10)
+        font.setBold(True)
+        painter.setFont(font)
+        painter.drawText(QtCore.QRectF(-8, -8, 16, 16), QtCore.Qt.AlignCenter,
+                         self.number)
+
+
 DROP_EXTS = ('.frsession', '.json')
 
 
@@ -161,6 +187,7 @@ def dropped_paths(event):
 
 class PlaybackSurface(QtWidgets.QGraphicsView):
     cropChanged = Signal(object)        # QRectF in native pixels, or None
+    artistTrackPointsChanged = Signal(object)  # tuple of displayed native pixel positions
     scrubRequested = Signal(int)        # +/- frame delta from the wheel
     mediaDropped = Signal(object)       # local paths dropped onto the viewport
     importRequested = Signal()          # placeholder button clicked
@@ -188,7 +215,11 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self._panning = False
         self._pan_last = QtCore.QPoint()
+        self._wheel_scrub_remainder = 0
+        self._wheel_scrub_mode = None
 
+        self._artist_track_handles = []
+        self._artist_track_drag = None
         self._native = QtCore.QSizeF(0, 0)
         # Scene remains native: PAR/rotation acts uniformly on image, crop,
         # annotations, selection, onion ghosts, and pixel probe markers.
@@ -537,6 +568,45 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             self._native.width() - native.x() if self._flip_h else native.x(),
             self._native.height() - native.y() if self._flip_v else native.y())
 
+    def set_artist_track_points(self, points):
+        points = tuple(points)
+        if self._artist_track_drag is not None and points:
+            return  # Do not let a repaint or crop refresh fight the drag.
+        if not points and self._artist_track_drag is not None:
+            self._artist_track_drag = None
+            self.viewport().unsetCursor()
+        while len(self._artist_track_handles) < len(points):
+            item = _ArtistTrackHandle(len(self._artist_track_handles) + 1)
+            self.scene().addItem(item)
+            self._artist_track_handles.append(item)
+        for i, item in enumerate(self._artist_track_handles):
+            if i < len(points):
+                item.setPos(float(points[i][0]), float(points[i][1]))
+                item.show()
+            else:
+                item.hide()
+
+    def artist_track_points(self):
+        return tuple((item.pos().x(), item.pos().y())
+                     for item in self._artist_track_handles if item.isVisible())
+
+    def _artist_track_hit(self, viewport_position):
+        closest, distance = None, 12 * 12
+        for item in self._artist_track_handles:
+            if not item.isVisible():
+                continue
+            delta = self.mapFromScene(item.scenePos()) - viewport_position
+            squared = delta.x() ** 2 + delta.y() ** 2
+            if squared < distance:
+                closest, distance = item, squared
+        return closest
+
+    def _move_artist_handle(self, viewport_position):
+        item, offset = self._artist_track_drag
+        point = self.mapToScene(viewport_position) + offset
+        item.setPos(utils.clamp(point.x(), 0, self._native.width() - 1),
+                    utils.clamp(point.y(), 0, self._native.height() - 1))
+
     def set_display(self, pixmap):
         """Show a pixmap (live frame or poster still), scaled+flipped to native."""
         if pixmap is None or pixmap.isNull():
@@ -576,6 +646,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             self._scrub_badge.hide()
 
     def clear(self):
+        self.set_artist_track_points(())
         self.clear_scrub_preview()
         self.frame_item.setPixmap(QtGui.QPixmap())
         self.set_tracked_quad(None)
@@ -1977,7 +2048,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
     def _is_zoomed(self):
         return self._view_zoom_scale() > self._fit_scale() * 1.001
 
-    def _zoom(self, factor, to_cursor=True):
+    def _zoom(self, factor, to_cursor=True, position=None):
         """Scale the view by ``factor``, clamped to [fit, 40x fit].
 
         The frame never zooms out past a full fit, so the viewer cannot get
@@ -1991,11 +2062,26 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         target = utils.clamp(current * float(factor), fit, fit * 40.0)
         if current <= 0 or abs(target - current) < 1e-6:
             return
-        anchor = (QtWidgets.QGraphicsView.AnchorUnderMouse if to_cursor
-                  else QtWidgets.QGraphicsView.AnchorViewCenter)
+        if target == fit:
+            self._fit()
+            return
+        # The wheel event supplies its real viewport position. Relying on
+        # AnchorUnderMouse would use Qt's last mouse-move position instead.
+        native = None
+        if to_cursor and position is not None:
+            inverse, ok = self.viewportTransform().inverted()
+            if ok:
+                native = inverse.map(QtCore.QPointF(position))
+        anchor = (QtWidgets.QGraphicsView.AnchorUnderMouse
+                  if to_cursor and position is None else
+                  QtWidgets.QGraphicsView.AnchorViewCenter)
         self.setTransformationAnchor(anchor)
         self.scale(target / current, target / current)
         self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorViewCenter)
+        if native is not None:
+            point = self.viewportTransform().map(native)
+            self._pan_by(round(position.x() - point.x()),
+                         round(position.y() - point.y()))
         self._rebuild_drawing_items()
         if self._eraser_cursor.isVisible():
             self._update_eraser_cursor(self._eraser_cursor.rect().center())
@@ -2055,6 +2141,13 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         if self._tablet_active:
             event.accept()
             return
+        if event.button() == QtCore.Qt.LeftButton and self._tool == 'crop':
+            handle = self._artist_track_hit(event.pos())
+            if handle is not None:
+                self._artist_track_drag = handle, handle.pos() - self.mapToScene(event.pos())
+                self.viewport().setCursor(QtCore.Qt.ClosedHandCursor)
+                event.accept()
+                return
         if event.button() == QtCore.Qt.MiddleButton and not self._native.isEmpty():
             self._panning = True
             self._pan_last = event.pos()
@@ -2105,6 +2198,10 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         if self._tablet_active:
             event.accept()
             return
+        if self._artist_track_drag is not None:
+            self._move_artist_handle(event.pos())
+            event.accept()
+            return
         if self._panning:
             delta = event.pos() - self._pan_last
             self._pan_last = event.pos()
@@ -2149,6 +2246,13 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
 
     def mouseReleaseEvent(self, event):
         if self._tablet_active:
+            event.accept()
+            return
+        if self._artist_track_drag is not None and event.button() == QtCore.Qt.LeftButton:
+            self._move_artist_handle(event.pos())
+            self._artist_track_drag = None
+            self.viewport().unsetCursor()
+            self.artistTrackPointsChanged.emit(self.artist_track_points())
             event.accept()
             return
         if self._panning and event.button() == QtCore.Qt.MiddleButton:
@@ -2276,22 +2380,39 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         return False
 
     def wheelEvent(self, event):
-        # Ctrl + wheel (mouse or trackpad): zoom toward the cursor.
-        if event.modifiers() & QtCore.Qt.ControlModifier:
-            delta = event.angleDelta().y() or event.pixelDelta().y()
+        modifiers = event.modifiers()
+        pixel = event.pixelDelta().y()
+        angle = event.angleDelta().y()
+        # Qt maps macOS Command to ControlModifier and physical Control to
+        # MetaModifier; accept both so either documented modifier works.
+        zoom_modifier = (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier)
+        if modifiers & zoom_modifier:
+            self._wheel_scrub_remainder = 0
+            self._wheel_scrub_mode = None
+            delta = pixel * 3 if pixel else angle
             if delta:
-                self._zoom(1.0015 ** delta, to_cursor=True)
+                position = (event.position() if hasattr(event, 'position')
+                            else event.posF())
+                self._zoom(1.0015 ** delta, position=position)
             event.accept()
             return
-        # Trackpad two-finger drag while zoomed in: pan the frame.
-        pixel = event.pixelDelta()
-        if self._is_zoomed() and not pixel.isNull():
-            self._pan_by(pixel.x(), pixel.y())
-            event.accept()
-            return
-        # Otherwise the wheel scrubs the clip, exactly as before.
-        delta = event.angleDelta().y()
+        phase = event.phase()
+        if phase in (QtCore.Qt.ScrollBegin, QtCore.Qt.ScrollEnd):
+            self._wheel_scrub_remainder = 0
+            self._wheel_scrub_mode = None
+        # Use a single delta stream; trackpads can report both. Carry fractions
+        # instead of seeking a frame for every high-resolution wheel event.
+        delta, units = (pixel, 40) if pixel else (angle, 120)
         if delta:
-            step = 10 if event.modifiers() & QtCore.Qt.ShiftModifier else 1
-            self.scrubRequested.emit(step if delta > 0 else -step)
+            step = 10 if modifiers & QtCore.Qt.ShiftModifier else 1
+            mode = (units, step)
+            if self._wheel_scrub_mode != mode:
+                self._wheel_scrub_remainder = 0
+                self._wheel_scrub_mode = mode
+            total = self._wheel_scrub_remainder + delta
+            ticks = abs(total) // units
+            ticks = ticks if total >= 0 else -ticks
+            self._wheel_scrub_remainder = total - ticks * units
+            if ticks:
+                self.scrubRequested.emit(ticks * step)
         event.accept()

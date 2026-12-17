@@ -126,6 +126,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracked_quads = {}
         self.tracked_quality = {}
         self.tracked_feature_points = {}
+        self._artist_seed_layouts = {}
+        self._artist_track_result_mode = None
         self._track_point_flips = (False, False)
         self._track_point_overlay_key = None
         self._stabilization_plan = None
@@ -222,6 +224,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
         self._connect()
         self._restore_preferences()
+        self._update_tracking_input()
         self._current_flip_h = self.act_flip_h.isChecked()
         self._current_flip_v = self.act_flip_v.isChecked()
         self._connect_preference_saving()
@@ -1198,6 +1201,17 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'No pixels are baked or exported; unsupported tracks refuse. '
             'Disable before media delivery.')
         tracker.addWidget(self.stabilize_view_cb)
+        placement = QtWidgets.QHBoxLayout()
+        self.artist_points_cb = QtWidgets.QCheckBox('Place tracking points')
+        self.artist_points_cb.setChecked(self.settings.get_bool('tracking/place_points', True))
+        self.artist_points_cb.setToolTip(
+            'Drag the numbered handles onto distinct, high-contrast details. '
+            'Turn this off to let the tracker pick its own image features.')
+        placement.addWidget(self.artist_points_cb)
+        self.reset_artist_points_btn = QtWidgets.QPushButton('Reset Points')
+        self.reset_artist_points_btn.setToolTip('Reposition the numbered points inside the crop.')
+        placement.addWidget(self.reset_artist_points_btn)
+        tracker.addLayout(placement)
         self.reference_point_cb = QtWidgets.QCheckBox('Use reference point')
         self.reference_point_cb.setToolTip(
             'Show a reference point inside the crop. Drag it onto the detail '
@@ -1223,6 +1237,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.clear_track_btn.setEnabled(False)
             self.tracking_mode.setEnabled(False)
             self.reference_point_cb.setEnabled(False)
+            self.artist_points_cb.setEnabled(False)
+            self.reset_artist_points_btn.setEnabled(False)
             self.show_track_points_cb.setEnabled(False)
             self.tracking_lbl.setText('Tracking unavailable')
         self.tracking_mode.setToolTip(
@@ -1547,6 +1563,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _connect(self):
         self.player.frameChanged.connect(self._on_frame_changed)
         self.player.framePresented.connect(self._on_picture_for_lanes)
+        self.player.framePresented.connect(self._refresh_artist_tracking_points)
         self.player.cacheChanged.connect(self.timeline.set_cache_ranges)
         self.player.bufferProgressChanged.connect(self.timeline.set_buffer_progress)
         self.player.playingChanged.connect(self._on_playing_changed)
@@ -1603,6 +1620,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.show_track_points_cb.toggled.connect(self._update_tracking_feature_points)
             self.show_track_points_cb.toggled.connect(
                 lambda checked: self.settings.set('tracking/show_points', bool(checked)))
+            self.artist_points_cb.toggled.connect(self._update_tracking_input)
+            self.artist_points_cb.toggled.connect(
+                lambda checked: self.settings.set('tracking/place_points', bool(checked)))
+            self.reset_artist_points_btn.clicked.connect(self._reset_artist_tracking_points)
+            self.surface.artistTrackPointsChanged.connect(self._store_artist_tracking_points)
             self.reference_point_cb.toggled.connect(self._set_reference_point_enabled)
             self.surface.anchorChanged.connect(self._on_anchor_moved)
 
@@ -1668,7 +1690,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.review_flip_v.toggled.connect(self.act_flip_v.setChecked)
         self.act_flip_v.toggled.connect(self.review_flip_v.setChecked)
         self.tracking_mode.currentIndexChanged.connect(
-            lambda *_: self._clear_tracking() if self.tracking_enabled else None)
+            self._tracking_mode_changed)
         self.fit_btn.clicked.connect(self.surface.fit_view)
         self.zoom_out_btn.clicked.connect(lambda: self.surface.zoom_by(0.8))
         self.zoom_in_btn.clicked.connect(lambda: self.surface.zoom_by(1.25))
@@ -2525,6 +2547,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._schedule_scene_state_save()
 
     def _load(self, info):
+        self._artist_seed_layouts.clear()
+        self._artist_track_result_mode = None
         self._media_open_generation += 1
         self._navigation_generation += 1
         if not self._scene_restore_loading:
@@ -3246,6 +3270,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self._apply_tracked_crop()
             self._refresh_tracking_quality()
         self._apply_stabilization_frame(frame)
+        self._refresh_artist_tracking_points()
         # A moving playhead is navigation, not an edit. Scene save/shutdown
         # still captures its final position without generating autosaves.
 
@@ -3259,6 +3284,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             # decoder and was reproducibly unstable in scrub→Play sequences.
             self._maya_read_timer.stop()
             self._queued_player_frame = None
+        self._refresh_artist_tracking_points()
         self.play_btn.setIcon(self._transport_icon('SP_MediaPause' if playing else 'SP_MediaPlay'))
 
     def _range_changed(self, *args):
@@ -3398,9 +3424,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.surface.set_tool('draw' if name == 'draw' else
                               'crop' if name in ('crop', 'track') else 'select')
         self.act_side.setChecked(True)
+        self._refresh_artist_tracking_points()
 
     def _toggle_side(self, visible):
         self.side.setVisible(visible)
+        self._refresh_artist_tracking_points()
 
     def _toggle_toolbar(self, visible):
         self.toolbar.setVisible(visible)
@@ -4019,6 +4047,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         crop = self.surface.crop()
         if crop is None:
             self.crop_lbl.setText('None (full frame)')
+            self._refresh_artist_tracking_points()
             if self.tracking_enabled and not self._applying_tracked:
                 self._clear_tracking()
             return
@@ -4035,6 +4064,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                         x + w / 2.0 - center[0], y + h / 2.0 - center[1])
                     self._update_tracking_overlay()
                     self._persist_tracking_record()
+
+        if not self._applying_tracked:
+            self._refresh_artist_tracking_points()
 
     def _on_flip_changed(self, *args):
         horizontal = self.act_flip_h.isChecked()
@@ -4086,6 +4118,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     self.tracking_offset.setY(-self.tracking_offset.y())
                 self._apply_tracked_crop()
                 self._persist_tracking_record()
+
+        self._refresh_artist_tracking_points()
 
     # ----------------------------------------------------------- tracking
     def _apply_stabilization_frame(self, dense_frame):
@@ -4507,6 +4541,79 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self._applying_tracked = False
         self._update_tracking_overlay()
 
+    def _artist_tracking_mode(self):
+        return int(self.tracking_mode.currentData() or 1)
+
+    def _artist_flip(self, points, flips=None):
+        if flips is None:
+            flips = self.act_flip_h.isChecked(), self.act_flip_v.isChecked()
+        h, v = flips
+        return tuple((self.info.width - 1 - float(x) if h else float(x),
+                      self.info.height - 1 - float(y) if v else float(y)) for x, y in points)
+
+    def _default_artist_points(self, mode):
+        fractions = {1: ((.5, .5),), 2: ((.25, .5), (.75, .5)),
+                     3: ((.24, .24), (.76, .24), (.5, .76)),
+                     4: ((.24, .24), (.76, .24), (.76, .76), (.24, .76))}
+        x, y, w, h = self.surface.crop() or (0, 0, self.info.width, self.info.height)
+        return tuple((min(self.info.width - 1, x + fx * max(0, w - 1)),
+                      min(self.info.height - 1, y + fy * max(0, h - 1)))
+                     for fx, fy in fractions[mode])
+
+    def _current_artist_points(self):
+        mode = self._artist_tracking_mode()
+        frame = self.player.current_frame
+        layout = self._artist_seed_layouts.get(mode)
+        if layout is not None and layout[0] == frame:
+            return self._artist_flip(layout[1])
+        if self.tracking_enabled and self._artist_track_result_mode == mode:
+            observation = self.tracked_feature_points.get(frame)
+            reading = self.tracked_quality.get(frame, {})
+            if observation is not None and reading.get('status') in ('tracked', 'reference'):
+                points = observation[1]
+                if len(points) == mode:
+                    return self._artist_flip(self._artist_flip(points, self._track_point_flips))
+        if layout is not None:
+            return self._artist_flip(layout[1])
+        return self._default_artist_points(mode)
+
+    def _refresh_artist_tracking_points(self, _frame=None):
+        if not hasattr(self, 'artist_points_cb') or not hasattr(self, 'player'):
+            return
+        show = (self.info is not None and self._tracking_available
+                and self.artist_points_cb.isChecked()
+                and self.side.isVisible() and self.tool_stack.currentWidget()
+                is self._tool_pages.get('track')
+                and self._tracking_job is None and not self.player.playing
+                and self.player._presented == self.player.current_frame)
+        self.reset_artist_points_btn.setEnabled(show)
+        self.surface.set_artist_track_points(self._current_artist_points() if show else ())
+
+    def _update_tracking_input(self, _checked=None):
+        automatic = not self.artist_points_cb.isChecked()
+        self.reference_point_cb.setEnabled(automatic and self._tracking_available)
+        self.surface.set_anchor_enabled(automatic and self._tracking_available
+                                        and self.reference_point_cb.isChecked())
+        self._refresh_artist_tracking_points()
+
+    def _store_artist_tracking_points(self, points):
+        if self.info is None or len(points) != self._artist_tracking_mode():
+            return
+        self._artist_seed_layouts[self._artist_tracking_mode()] = (
+            self.player.current_frame, self._artist_flip(points))
+        self.status_lbl.setText('Point placed. Run Track Forward to use this layout.')
+
+    def _reset_artist_tracking_points(self):
+        if self.info is None:
+            return
+        self._store_artist_tracking_points(self._default_artist_points(self._artist_tracking_mode()))
+        self._refresh_artist_tracking_points()
+
+    def _tracking_mode_changed(self, _index):
+        if self.tracking_enabled:
+            self._clear_tracking()
+        self._refresh_artist_tracking_points()
+
     def _verify_tracking(self):
         if not self._tracking_available:
             return False
@@ -4519,6 +4626,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.clear_track_btn.setEnabled(False)
         self.tracking_mode.setEnabled(False)
         self.reference_point_cb.setEnabled(False)
+        self.artist_points_cb.setEnabled(False)
+        self.reset_artist_points_btn.setEnabled(False)
+        self._refresh_artist_tracking_points()
         self.show_track_points_cb.setEnabled(False)
         self.tracking_lbl.setText('Tracking unavailable')
         return False
@@ -4531,6 +4641,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         start, end = self.player.current_frame, self.player.out_frame
         if end <= start:
             return
+        if self.artist_points_cb.isChecked() and self.player._presented != start:
+            self.status_lbl.setText('Wait for the exact frame before placing tracking points.')
+            return
         # Validate the new crop/plate range BEFORE pausing playback or
         # cancelling an existing track. Refused requests are no-ops, not
         # navigation mutations, and cannot needlessly disturb an artist.
@@ -4542,11 +4655,12 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             frame_numbers=(self.info.frame_numbers if self.info.is_sequence else None),
             existing_source_frames=(self.info.sequence_source_frames
                                     if self.info.is_sequence else None),
-            reference=self._reference_region(crop))
+            reference=(None if self.artist_points_cb.isChecked() else self._reference_region(crop)),
+            manual_points=(self._current_artist_points() if self.artist_points_cb.isChecked() else None))
         try:
             job.validate_range()
         except (OSError, ValueError, IndexError) as exc:
-            self.tracking_lbl.setText('Tracking not started: unsafe frame range')
+            self.tracking_lbl.setText('Tracking not started: check range or point layout')
             self.status_lbl.setText('Tracking unavailable: {}'.format(exc))
             job.deleteLater()
             return
@@ -4559,6 +4673,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._update_tracking_feature_points()
         # A cancelled reader can finish after this window is gone.
         self._tracking_job = job
+        self._refresh_artist_tracking_points()
         job.progress.connect(
             lambda p: (self.tracking_lbl.setText('Tracking… {}%'.format(p)),
                        self._task_update('track', p))
@@ -4600,7 +4715,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         return x, y, width, height
 
     def _set_reference_point_enabled(self, enabled):
-        self.surface.set_anchor_enabled(enabled)
+        self.surface.set_anchor_enabled(enabled and not self.artist_points_cb.isChecked())
         self.settings.set('tracking/reference_point', bool(enabled))
         if enabled and self.surface.crop() is None:
             self.status_lbl.setText('Draw a crop to place the reference point.')
@@ -4620,6 +4735,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if not self._closed:
             self.track_btn.setEnabled(self.info is not None and self._tracking_available)
             self.tracking_mode.setEnabled(self._tracking_available)
+            self._refresh_artist_tracking_points()
 
     def _on_tracking_quality(self, job, values):
         if self._tracking_job is not job or self._closed:
@@ -4633,6 +4749,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracked_quads = quads or {}
         job = self._tracking_job
         self.tracked_feature_points = getattr(job, 'feature_points_by_frame', {})
+        self._artist_track_result_mode = job.mode if getattr(job, 'manual_points', None) is not None else None
         self._track_point_flips = (bool(getattr(job, 'flip_h', False)),
                                    bool(getattr(job, 'flip_v', False)))
         self.tracking_size = crop_size

@@ -84,6 +84,96 @@ class TrackingOverlayTests(unittest.TestCase):
         self.assertEqual(FrameReviewerWindow._nearest_center(owner, 91), (10, 12))
         self.assertEqual(len(FrameReviewerWindow._nearest_quad(owner, 91)), 4)
 
+    def test_artist_models_recover_the_four_distinct_transform_types(self):
+        from framereviewer.viewer import tracking
+        if not tracking.HAVE_CV2:
+            self.skipTest('OpenCV and NumPy are required')
+        np = tracking.np
+        square = np.float32(((35, 38), (88, 42), (86, 90), (32, 85)))
+        matrices = (
+            [[1, 0, 3], [0, 1, -2], [0, 0, 1]],
+            [[1.05, -.13, 3], [.13, 1.05, -2], [0, 0, 1]],
+            [[1.01, .05, 2], [-.02, 1.04, 1], [0, 0, 1]],
+            [[1.02, .012, 2], [-.015, 1.03, 1], [.0002, -.0001, 1]],
+        )
+        for mode, matrix in enumerate(matrices, 1):
+            with self.subTest(mode=mode):
+                matrix = np.asarray(matrix)
+                before = square[:mode]
+                after = tracking._transformed_points(matrix, before)
+                restored = tracking._fit_artist_motion(before, after, mode)
+                np.testing.assert_allclose(restored, matrix, atol=1e-4)
+        with self.assertRaisesRegex(ValueError, 'straight line'):
+            tracking._validate_artist_points(((1, 1), (12, 12), (25, 25)), 3)
+        with self.assertRaisesRegex(ValueError, 'farther apart'):
+            tracking._validate_artist_points(((4, 5), (5, 6)), 2)
+        with self.assertRaisesRegex(ValueError, 'inside'):
+            tracking._validate_artist_points(((130, 30),), 1, 100, 100)
+
+    def test_artist_worker_uses_the_placed_points_and_never_reseeds(self):
+        from framereviewer.viewer import tracking
+        if not tracking.HAVE_CV2:
+            self.skipTest('OpenCV and NumPy are required')
+        cv2, np = tracking.cv2, tracking.np
+        rng = np.random.default_rng(42)
+        image = rng.integers(0, 256, (144, 144, 3), dtype=np.uint8)
+        move = np.float32([[1, 0, 3], [0, 1, 2]])
+        shifted = cv2.warpAffine(image, move, (144, 144))
+        blank = np.zeros_like(image)
+        positions = ((43, 42), (100, 43), (97, 103), (42, 105))
+        for mode in range(1, 5):
+            with self.subTest(mode=mode):
+                job = tracking.TrackingJob(
+                    'ffmpeg', '/unused', [], 24, 0, 3, (20, 20, 104, 104),
+                    False, False, mode=mode, frame_size=(144, 144),
+                    manual_points=positions[:mode])
+                job._frames = lambda: iter((image, shifted, blank, shifted))
+                def forbidden(*_):
+                    self.fail('artist-led tracking must not reseed from automatic features')
+                job._features = forbidden
+                errors, results = [], []
+                job.error.connect(errors.append)
+                job.result.connect(lambda *args: results.append(args))
+                job.run()
+                self.assertEqual(errors, [])
+                self.assertEqual(job.quality_by_frame[1]['inlier_count'], mode)
+                np.testing.assert_array_equal(job.feature_points_by_frame[0][1], positions[:mode])
+                np.testing.assert_allclose(job.feature_points_by_frame[1][1],
+                                           np.asarray(positions[:mode]) + (3, 2), atol=.4)
+                self.assertTrue(job.quality_by_frame[2]['lost'])
+                self.assertTrue(job.quality_by_frame[3]['lost'])
+                self.assertEqual(results[0][0][2], results[0][0][1])
+                self.assertNotIn(3, job.feature_points_by_frame)
+
+    def test_mouse_drag_repositions_a_numbered_handle_in_native_space(self):
+        try:
+            from PySide6.QtTest import QTest
+        except ImportError:
+            from PySide2.QtTest import QTest
+        from framereviewer.viewer.surface import PlaybackSurface
+
+        surface = PlaybackSurface()
+        self.addCleanup(surface.close)
+        surface.resize(320, 260)
+        surface.set_native_size(120, 100)
+        surface.set_tool('crop')
+        surface.show()
+        self.app.processEvents()
+        moved = []
+        surface.artistTrackPointsChanged.connect(moved.append)
+        for count in range(1, 5):
+            surface.set_artist_track_points(((20 + i * 18, 30) for i in range(count)))
+            self.assertEqual(len(surface.artist_track_points()), count)
+        start = surface.mapFromScene(QtCore.QPointF(20, 30))
+        end = surface.mapFromScene(QtCore.QPointF(43, 67))
+        QTest.mousePress(surface.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, start)
+        QTest.mouseRelease(surface.viewport(), QtCore.Qt.LeftButton, QtCore.Qt.NoModifier, end)
+        self.assertEqual(len(moved), 1)
+        self.assertAlmostEqual(moved[0][0][0], 43, delta=1)
+        self.assertAlmostEqual(moved[0][0][1], 67, delta=1)
+        self.assertEqual(moved[0][1:], ((38, 30), (56, 30), (74, 30)))
+        self.assertIsNone(surface.crop())
+
     def test_tracking_worker_only_records_seeds_and_accepted_observations(self):
         from framereviewer.viewer import tracking
         if not tracking.HAVE_CV2:

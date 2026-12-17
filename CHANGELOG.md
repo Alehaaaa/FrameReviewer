@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Place numbered tracking points directly on the image in Position,
+  Rotation/Scale, Affine, and Perspective modes. The chosen points drive the
+  actual motion fit; missing points are held, never silently replaced.
+
 - Show the tracker's measured inlier points on the exact tracked frame.
   Canvas points are preview-only, with no synthetic markers on lost frames.
 - Detect new tracking corners in the selected region rather than scanning
