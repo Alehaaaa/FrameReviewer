@@ -832,18 +832,25 @@ export FRAMEREVIEWER_FFMPEG=/path/to/ffmpeg
 export FRAMEREVIEWER_FFPROBE=/path/to/ffprobe
 ```
 
-Playback cache defaults are 1280 pixels wide, 256 MiB, 96 frames maximum,
-48-frame decode batches, and OpenRV's 25% look-back allocation. Facilities or
-troubleshooting sessions can override them without changing source code:
+Playback caches decoded pictures, not the full timeline. Look-Ahead is the
+default. It keeps up to four seconds (96 frames maximum, with less retained
+when the RAM budget requires it), with roughly one quarter behind the
+playhead for quick scrubs. The window follows the play direction, drops
+old frames and refills at the new position after a seek. The blue timeline
+bar shows only the decoded frames currently in RAM; thumbnails are separate.
+Forward movie playback keeps a single FFmpeg stream open, pausing reads when
+the window is full.
 
-```bash
-export FRAMEREVIEWER_DECODE_WIDTH=1920
-export FRAMEREVIEWER_CACHE_MB=512
-export FRAMEREVIEWER_CACHE_FRAMES=144
-export FRAMEREVIEWER_CACHE_BATCH=48
-export FRAMEREVIEWER_CACHE_LOOKBACK=25
-export FRAMEREVIEWER_CACHE_MODE=lookahead  # off, region, or lookahead
-```
+Timeline drags display cached pictures synchronously in either direction.
+On a cold jump, the viewer can show a labelled intermediate scrub sample while
+decoding, then presents the exact requested frame on release. The transient
+sample never changes annotation frame identity or the timeline's RAM indicator.
+
+Explicit movie and sequence opens probe off the Maya UI thread. A movie uses
+one ffprobe call for both video and audio metadata. Optional thumbnails and
+waveform generation wait until the first picture is shown. Help → Playback
+Diagnostics reports time from player load to the first picture, excluding
+file resolution and probing.
 
 Cross-platform media can be relinked with path-mapping rules (source root to
 destination root, `;` or newline separated). Rules are applied longest-match
@@ -857,9 +864,9 @@ Values are validated and bounded at startup. Use **Help → Playback
 Diagnostics…** to inspect the effective policy, active backend, resident cache,
 planned window, pending uploads, buffering, and dropped/presented frame counts.
 The **Playback → Cache** menu follows OpenRV's three public modes: Off,
-Region Cache, and Look-Ahead Cache. Region Cache fills from the marked In point
-until the range or memory/frame budget is exhausted; Look-Ahead Cache maintains
-a direction-aware rolling window around the playhead.
+Region Cache, and Look-Ahead Cache. Region holds the explicit In/Out range
+when it fits in RAM and uses a moving window otherwise. Off keeps only
+the requested frame. Look-Ahead is the everyday streaming mode.
 
 For existing installations, `VIDEOCROPPER_FFMPEG` and `VIDEOCROPPER_FFPROBE` are accepted as compatibility fallbacks.
 

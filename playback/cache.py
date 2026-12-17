@@ -21,9 +21,12 @@ from __future__ import absolute_import
 import os
 import subprocess
 import threading
+import time
+from functools import lru_cache
 
 from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import media_environment, _no_window_kwargs
+from .cache_window import planned_frames
 
 CACHE_OFF = 'off'
 CACHE_REGION = 'region'
@@ -32,10 +35,15 @@ CACHE_MODES = (CACHE_OFF, CACHE_REGION, CACHE_LOOKAHEAD)
 
 DEFAULT_CACHE_MB = 2048
 DEFAULT_DECODE_WIDTH = 2048
-LOOKAHEAD_SECONDS = 4.0
-BEHIND_FRAMES = 12
-QT_READABLE = tuple('.' + bytes(f).decode('ascii').lower()
-                    for f in QtGui.QImageReader.supportedImageFormats())
+PENDING_FRAMES = 4
+SCRUB_RESTART_SECONDS = .040
+SCRUB_FIRST_SAMPLE_SECONDS = .125
+
+
+@lru_cache(maxsize=1)
+def _qt_readable():
+    return frozenset('.' + bytes(f).decode('ascii').lower()
+                     for f in QtGui.QImageReader.supportedImageFormats())
 
 
 def contiguous_ranges(frames):
@@ -63,7 +71,8 @@ def ffmpeg_still(ffmpeg, path, size=None):
             '-frames:v', '1']
     if size:
         args += ['-vf', 'scale={}:{}'.format(*size),
-                 '-pix_fmt', 'bgra', '-f', 'rawvideo', 'pipe:1']
+                 '-threads', '1', '-vsync', '0', '-pix_fmt', 'bgra',
+                '-f', 'rawvideo', 'pipe:1']
     else:  # unknown size: let FFmpeg hand back a PNG
         args += ['-f', 'image2pipe', '-c:v', 'png', 'pipe:1']
     kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -83,7 +92,7 @@ def read_image(path, size, ffmpeg=None):
     """Read one still, scaled to ``size`` (thread-safe)."""
     if not path or not os.path.isfile(path):
         return QtGui.QImage()
-    if os.path.splitext(path)[1].lower() in QT_READABLE:
+    if os.path.splitext(path)[1].lower() in _qt_readable():
         reader = QtGui.QImageReader(path)
         reader.setAutoTransform(True)
         if size:
@@ -112,18 +121,21 @@ def placeholder_image(policy, size):
 class _MovieDecoder(threading.Thread):
     """Stream frames ``start..end`` of a movie from one FFmpeg process."""
 
-    def __init__(self, cache, ffmpeg, path, fps, start, end, size, generation):
+    def __init__(self, cache, ffmpeg, path, fps, start, end, size, generation, ceiling):
         threading.Thread.__init__(self, name='FrameReviewerMovieDecode')
         self.daemon = True
         self.cache, self.ffmpeg, self.path = cache, ffmpeg, path
         self.fps, self.size, self.generation = float(fps), size, generation
         self.start_frame, self.end = int(start), int(end)
         self.position = int(start)          # next frame this decoder emits
-        self._stop = threading.Event()
+        self.ceiling = ceiling
+        self._cancel = threading.Event()
         self._proc = None
 
     def stop(self):
-        self._stop.set()
+        self._cancel.set()
+        with self.cache._condition:
+            self.cache._condition.notify_all()
         proc = self._proc
         if proc is not None and proc.poll() is None:
             try:
@@ -133,33 +145,38 @@ class _MovieDecoder(threading.Thread):
 
     @property
     def stopped(self):
-        return self._stop.is_set()
+        return self._cancel.is_set()
 
     def run(self):
         width, height = self.size
         frame_bytes = width * height * 4
         args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-threads', '2', '-filter_threads', '1',
                 '-ss', '{:.6f}'.format(self.start_frame / self.fps), '-i', self.path,
                 '-an', '-sn', '-dn', '-map', '0:v:0',
                 '-frames:v', str(self.end - self.start_frame + 1),
                 '-vf', 'scale={}:{}:flags=bilinear'.format(width, height),
-                '-pix_fmt', 'bgra', '-f', 'rawvideo', 'pipe:1']
+                '-threads', '1', '-vsync', '0', '-pix_fmt', 'bgra',
+                '-f', 'rawvideo', 'pipe:1']
         kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                      bufsize=frame_bytes * 2, env=media_environment())
+                      bufsize=256 * 1024, env=media_environment())
         kwargs.update(_no_window_kwargs())
         try:
             self._proc = subprocess.Popen(args, **kwargs)
             stream = self._proc.stdout
-            while not self._stop.is_set() and self.position <= self.end:
-                data = stream.read(frame_bytes)
-                if not data or len(data) < frame_bytes:
+            data = bytearray(frame_bytes)
+            while self.position <= self.end and self.cache._movie_slot(self):
+                # BufferedReader does the exact-length pipe copy in C. Reuse
+                # the staging array; QImage owns a copy before the next read.
+                read = stream.readinto(data)
+                if read != frame_bytes:
+                    if not self.stopped:
+                        self.cache._decoder_failed(self.generation,
+                            'Movie decoder ended before frame {}'.format(self.position))
                     break
                 image = QtGui.QImage(data, width, height, width * 4,
                                      QtGui.QImage.Format_ARGB32).copy()
-                if self._stop.is_set():
-                    break
-                self.cache._deliver(self.generation, self.position, image)
-                self.position += 1
+                self.cache._deliver_movie(self, image)
         except OSError as exc:
             self.cache._decoder_failed(self.generation, str(exc))
         finally:
@@ -171,12 +188,12 @@ class _MovieDecoder(threading.Thread):
                     pass
                 if self._proc.stdout is not None:
                     self._proc.stdout.close()
-            self.cache._decoder_finished(self)
 
 
 class FrameCache(QtCore.QObject):
     """Decoded frames for one source, filled around the playhead."""
 
+    scrubSample = Signal(int, object)  # displayed only as a transient drag preview
     frameReady = Signal(int)          # GUI thread: a frame became available
     changed = Signal(object, object)  # cached ranges, wanted window
     failed = Signal(str)
@@ -197,27 +214,38 @@ class FrameCache(QtCore.QObject):
         self.budget = max(64, int(budget_mb)) * 1024 * 1024
         self.mode = mode if mode in CACHE_MODES else CACHE_LOOKAHEAD
         self._frames = {}
-        self._lock = threading.Lock()
+        self._condition = threading.Condition()
         self._generation = 0
         self._decoder = None
         self._pool = []
         self._queue = []
-        self._queued = set()
+        self._inflight = set()
+        self._wanted = set()
+        self._failed_frame = None
+        self._active = True
+        self._published = None
         self._workers = max(1, int(workers))
         self._playhead, self._direction = 0, 1
         self._low, self._high = 0, self.frame_count - 1
         self._loop = True
         self._closed = False
         self._pending = []
+        self._scrubbing = False
+        self._scrub_final = False
+        self._scrub_sample = None
+        self._last_decoder_start = 0.0
+        self._seek_timer = QtCore.QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.timeout.connect(self._schedule)
         self._flush = QtCore.QTimer(self)
-        self._flush.setInterval(15)
+        self._flush.setInterval(8)
         self._flush.timeout.connect(self._flush_delivered)
         self._flush.start()
 
     # -- public ----------------------------------------------------------
     @property
     def capacity(self):
-        return max(2, self.budget // max(1, self.frame_bytes))
+        return max(1, self.budget // max(1, self.frame_bytes))
 
     def get(self, frame):
         return self._frames.get(int(frame))
@@ -229,10 +257,10 @@ class FrameCache(QtCore.QObject):
         return contiguous_ranges(self._frames)
 
     def set_mode(self, mode):
-        self.mode = mode if mode in CACHE_MODES else CACHE_LOOKAHEAD
-        if self.mode == CACHE_OFF:
-            keep = self._frames.get(self._playhead)
-            self._frames = {self._playhead: keep} if keep is not None else {}
+        new_mode = mode if mode in CACHE_MODES else CACHE_LOOKAHEAD
+        if new_mode != self.mode:
+            self._stop_decoder()
+            self.mode = new_mode
         self._schedule()
 
     def set_range(self, low, high, loop=True):
@@ -243,112 +271,167 @@ class FrameCache(QtCore.QObject):
 
     def focus(self, frame, direction=1):
         """Tell the cache where the playhead is and which way it moves."""
-        self._playhead = max(0, min(int(frame), self.frame_count - 1))
+        self._scrubbing = self._scrub_final = False
+        self._seek_timer.stop()
+        self._set_focus(frame, direction)
+
+    def scrub_focus(self, frame, direction, final=False):
+        # A fresh pointer press should not inherit the previous drag's delay.
+        if not self._scrubbing or self._scrub_final:
+            self._last_decoder_start = 0.0
+        self._scrubbing = True
+        self._scrub_final = bool(final)
+        if final:
+            self._seek_timer.stop()
+        self._set_focus(frame, direction)
+
+    def _set_focus(self, frame, direction):
+        frame = max(0, min(int(frame), self.frame_count - 1))
+        self._playhead = frame
         self._direction = -1 if direction < 0 else 1
         self._schedule()
+
+    def set_active(self, active):
+        if bool(active) != self._active:
+            self._active = bool(active)
+            self._schedule()
+
+    def focus_range(self, frame, direction, low, high):
+        """Update a composite member atomically; avoid launching at old marks."""
+        self._active = True
+        self._low, self._high, self._loop = low, high, False
+        self.focus(frame, direction)
 
     def shutdown(self):
         self._closed = True
         self._flush.stop()
+        self._seek_timer.stop()
         self._generation += 1
         self._stop_decoder()
-        with self._lock:
+        with self._condition:
             self._queue = []
-            self._queued.clear()
+            self._pending = []
+            self._scrub_sample = None
+            self._condition.notify_all()
         self._frames.clear()
 
-    # -- what to keep ----------------------------------------------------
-    def wanted(self):
-        """Frames to have cached, most urgent first."""
-        frame, low, high = self._playhead, self._low, self._high
-        if self.mode == CACHE_OFF:
-            return [frame]
-        if self.mode == CACHE_REGION:
-            limit = high - low + 1
-        else:
-            limit = int(LOOKAHEAD_SECONDS * self.fps) + 1
-        limit = min(limit, self.capacity - BEHIND_FRAMES, high - low + 1)
-        order, current = [], frame
-        if not low <= current <= high:
-            low, high = 0, self.frame_count - 1
-        for _ in range(max(1, limit)):
-            order.append(current)
-            current += self._direction
-            if current > high or current < low:
-                if not self._loop:
-                    break
-                current = low if current > high else high
-            if current == frame:
-                break
-        behind = [frame - self._direction * i for i in range(1, BEHIND_FRAMES + 1)]
-        order.extend(f for f in behind if low <= f <= high and f not in order)
-        return order
+    def wanted(self, *, prefetch_only=False):
+        if not self._active:
+            return []
+        return planned_frames(self._playhead, self._direction, self._low,
+                              self._high, self.frame_count, self.fps,
+                              self.capacity, self.mode, self._loop,
+                              prefetch_only=prefetch_only, scrub=self._scrubbing)
 
-    def _evict(self, wanted):
-        keep = set(wanted)
-        over = len(self._frames) - self.capacity
-        if self.mode == CACHE_OFF:
-            for frame in [f for f in self._frames if f not in keep]:
-                del self._frames[frame]
-            return
-        if over <= 0:
-            return
-        head, step = self._playhead, self._direction
+    def _publish(self, wanted):
+        # Report only resident decoded frames. A wrapped target is not one
+        # giant (start, end) range across the timeline.
+        target = contiguous_ranges(wanted)
+        state = (self.cached_ranges(), target[0] if len(target) == 1 else None)
+        if not self._closed and state != self._published:
+            self._published = state
+            self.changed.emit(*state)
 
-        def priority(frame):
-            outside = not self._low <= frame <= self._high
-            behind = (head - frame) * step
-            return (outside, behind if behind > 0 else -1, abs(frame - head))
-        for frame in sorted((f for f in self._frames if f not in keep),
-                            key=priority, reverse=True)[:over]:
-            del self._frames[frame]
-
-    # -- scheduling ------------------------------------------------------
     def _schedule(self):
         if self._closed:
             return
         wanted = self.wanted()
-        self._evict(wanted)
-        missing = [f for f in wanted if f not in self._frames]
+        keep = set(wanted)
+        with self._condition:
+            self._wanted = keep
+            staged = {f for g, f, _ in self._pending if g == self._generation}
+        for frame in self._frames.keys() - keep:
+            del self._frames[frame]
+        missing = [f for f in self.wanted(prefetch_only=True)
+                   if f not in self._frames and f not in staged]
         if self.movie:
             self._schedule_movie(missing)
         else:
             self._schedule_files(missing)
-        self.changed.emit(self.cached_ranges(), (wanted[0], wanted[-1]) if wanted else None)
+        self._publish(wanted)
 
     def _schedule_movie(self, missing):
         decoder = self._decoder
-        if not missing:
-            return
-        first = missing[0]
-        if decoder is not None and not decoder.stopped:
-            # Keep a running decoder if it will reach the next missing frame soon.
-            if decoder.position <= first <= decoder.end and first - decoder.position <= self.fps * 2:
-                return
+        if not self._active:
             self._stop_decoder()
-        wanted = set(missing)
-        block = max(8, int(self.fps * 2))
-        if self._direction < 0:
-            # Reverse: decode the block that ends at the needed frame, so the
-            # frames behind the playhead arrive together.
-            start = first
-            while start - 1 >= self._low and (start - 1) in wanted and first - start < block:
-                start -= 1
-            first, end = start, first
-        else:
-            end = first
-            while end + 1 <= self._high and (end + 1) in wanted:
+            return
+        if not missing:
+            # Keep the process parked without reading discarded frames after
+            # the artist narrows the marks or reduces the active window.
+            if decoder is not None:
+                with self._condition:
+                    if decoder.position not in self._wanted:
+                        decoder.ceiling = min(decoder.ceiling, decoder.position - 1)
+            return
+        # The movie worker may have staged more frames since _schedule
+        # took its snapshot. Do not restart FFmpeg for one of those frames.
+        with self._condition:
+            staged = {f for g, f, _ in self._pending if g == self._generation}
+            first = next((f for f in missing if f not in staged), None)
+        if first is None:
+            return
+        if self._failed_frame is not None:
+            if first == self._failed_frame:
+                return  # No endless FFmpeg respawn on a truncated file.
+            self._failed_frame = None
+        if decoder is not None and not decoder.stopped:
+            reuse_distance = max(8, int(self.fps * .75)) if self._scrubbing else 2
+            if (decoder.position <= first <= decoder.end and
+                    (first - decoder.position <= reuse_distance or
+                     (self._direction < 0 and not self._scrubbing))):
+                if first > decoder.ceiling:
+                    ceiling = first
+                    while ceiling + 1 in self._wanted and ceiling < decoder.end:
+                        ceiling += 1
+                    with self._condition:
+                        decoder.ceiling = ceiling
+                        self._condition.notify_all()
+                return
+            if self._scrubbing and not self._scrub_final:
+                # Give a cold decoder a chance to produce a real sample;
+                # otherwise every mouse move aborts FFmpeg during startup.
+                interval = (SCRUB_FIRST_SAMPLE_SECONDS
+                            if decoder.position == decoder.start_frame
+                            else SCRUB_RESTART_SECONDS)
+                remaining = interval - (time.monotonic() - self._last_decoder_start)
+                if remaining > 0:
+                    if not self._seek_timer.isActive():
+                        self._seek_timer.start(max(1, int(remaining * 1000) + 1))
+                    return
+            self._stop_decoder()
+        # A jump to a reverse frame needs that exact frame immediately. Once
+        # visible, fill a short reverse block using one forward decoder.
+        start, end = first, first
+        if self.mode != CACHE_OFF and self._direction < 0:
+            if self._playhead in self._frames:
+                while (start - 1 in self._wanted and start - 1 not in self._frames
+                       and first - start < 11):
+                    start -= 1
+        elif self.mode != CACHE_OFF:
+            end_limit = self._high if self._low <= first <= self._high else self.frame_count - 1
+            while end + 1 in self._wanted and end < end_limit:
                 end += 1
-            end = max(end, min(self._high, first + block))
+        ceiling = end
+        # For forward playback, keep FFmpeg attached and parked after the
+        # wanted interval; new frames extend the same stream as the head moves.
+        if self.mode != CACHE_OFF and self._direction > 0:
+            end = end_limit
         self._generation += 1
         self._decoder = _MovieDecoder(self, self.ffmpeg, self.movie, self.fps,
-                                      first, end, self.size, self._generation)
+                                      start, end, self.size, self._generation, ceiling)
+        self._last_decoder_start = time.monotonic()
         self._decoder.start()
 
+    def _movie_slot(self, decoder):
+        with self._condition:
+            self._condition.wait_for(lambda: self._closed or decoder.stopped or
+                (decoder.position <= decoder.ceiling and len(self._pending) < PENDING_FRAMES))
+            return not self._closed and not decoder.stopped
+
     def _schedule_files(self, missing):
-        with self._lock:
-            self._queue = [f for f in missing if f < len(self.files)]
-            self._queued = set(self._queue)
+        with self._condition:
+            self._queue = [f for f in missing
+                           if f < len(self.files) and f not in self._inflight]
         self._pool = [t for t in self._pool if t.is_alive()]
         while len(self._pool) < self._workers and self._queue:
             worker = threading.Thread(target=self._file_worker,
@@ -359,22 +442,30 @@ class FrameCache(QtCore.QObject):
             worker.start()
 
     def _file_worker(self, generation):
-        while not self._closed and generation == self._generation:
-            with self._lock:
-                if not self._queue:
+        while True:
+            with self._condition:
+                self._condition.wait_for(lambda: self._closed or not self._queue or
+                                          len(self._pending) < PENDING_FRAMES)
+                if self._closed or generation != self._generation or not self._queue:
                     return
                 frame = self._queue.pop(0)
-                self._queued.discard(frame)
-            if frame in self._frames:
-                continue
-            path = self.files[frame]
-            if path is None:
-                image = placeholder_image(self.missing_policy, self.size)
-            else:
-                image = read_image(path, self.size, self.ffmpeg)
-                if image.isNull():
-                    image = self._unreadable(frame)
-            self._deliver(generation, frame, image)
+                self._inflight.add(frame)
+            try:
+                path = self.files[frame]
+                if path is None:
+                    image = placeholder_image(self.missing_policy, self.size)
+                else:
+                    image = read_image(path, self.size, self.ffmpeg)
+                    if image.isNull():
+                        image = self._unreadable(frame)
+            except (RuntimeError, ValueError, OSError):
+                image = self._unreadable(frame)
+            with self._condition:
+                # Remove inflight atomically with publication, so scheduling
+                # cannot enqueue a second read for this frame.
+                self._inflight.discard(frame)
+                if not self._closed and frame in self._wanted:
+                    self._pending.append((generation, frame, image))
 
     def _unreadable(self, frame):
         image = QtGui.QImage(self.size[0], self.size[1], QtGui.QImage.Format_ARGB32)
@@ -390,40 +481,62 @@ class FrameCache(QtCore.QObject):
         if self._decoder is not None:
             self._decoder.stop()
             self._decoder = None
+            self._generation += 1
 
     # -- worker callbacks (any thread) -----------------------------------
-    def _deliver(self, generation, frame, image):
-        with self._lock:
-            self._pending.append((generation, frame, image))
+    def _deliver_movie(self, decoder, image):
+        with self._condition:
+            frame = decoder.position
+            if (not self._closed and decoder.generation == self._generation and
+                    not decoder.stopped):
+                if frame in self._wanted:
+                    self._pending.append((decoder.generation, frame, image))
+                if self._scrubbing and not self._scrub_final:
+                    # Keep only the nearest sample since the last GUI tick.
+                    # It never contributes to the exact-frame cache bar.
+                    sample = self._scrub_sample
+                    if (sample is None or sample[0] != decoder.generation or
+                            abs(frame - self._playhead) <= abs(sample[1] - self._playhead)):
+                        self._scrub_sample = (decoder.generation, frame, image)
+            decoder.position += 1
 
     def _decoder_failed(self, generation, message):
-        with self._lock:
-            self._pending.append((generation, None, message))
-
-    def _decoder_finished(self, decoder):
-        pass
+        with self._condition:
+            if not self._closed and generation == self._generation:
+                self._pending.append((generation, None, message))
 
     def _flush_delivered(self):
-        with self._lock:
+        with self._condition:
             pending, self._pending = self._pending, []
-        if not pending:
-            if self._decoder is not None and self._decoder.stopped:
-                self._decoder = None
+            sample, self._scrub_sample = self._scrub_sample, None
+            self._condition.notify_all()
+        decoder_done = self._decoder is not None and self._decoder.stopped
+        if decoder_done:
+            self._decoder = None
+        if not pending and not decoder_done and sample is None:
+            # A sequence worker can finish just as a new focus is scheduled.
+            # Retry any still-queued work after its thread has exited.
+            if self._queue:
                 self._schedule()
             return
         ready = []
+        failures = []
         for generation, frame, image in pending:
-            if frame is None:
-                self.failed.emit(image)
+            if self._closed or generation != self._generation:
                 continue
-            # Frames from a replaced decoder are still correct frames.
-            self._frames[frame] = image
-            ready.append(frame)
-        self._evict(self.wanted())
+            if frame is None:
+                failures.append(image)
+            elif frame in self._wanted:
+                self._frames[frame] = image
+                ready.append(frame)
+        if failures:
+            self._failed_frame = next((f for f in self.wanted(prefetch_only=True)
+                                       if f not in self._frames), None)
+            self.failed.emit(failures[-1])
         for frame in ready:
-            if frame in self._frames:
+            if not self._closed and frame in self._frames:
                 self.frameReady.emit(frame)
-        self.changed.emit(self.cached_ranges(), None)
-        if self._decoder is None or self._decoder.stopped:
-            self._decoder = None
-            self._schedule()
+        if (sample is not None and not self._closed and self._scrubbing and
+                not self._scrub_final and sample[0] == self._generation):
+            self.scrubSample.emit(sample[1], sample[2])
+        self._schedule()

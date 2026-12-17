@@ -12,8 +12,8 @@ from __future__ import absolute_import
 
 from ..core.qtcompat import QtCore, QtGui, Signal
 from . import composition as comp
-from .cache import (FrameCache, contiguous_ranges, decode_size, CACHE_LOOKAHEAD,
-                    CACHE_OFF, CACHE_REGION, LOOKAHEAD_SECONDS, BEHIND_FRAMES)
+from .cache import FrameCache, contiguous_ranges, decode_size, CACHE_LOOKAHEAD
+from .cache_window import planned_frames
 
 
 class CompositeCache(QtCore.QObject):
@@ -54,6 +54,9 @@ class CompositeCache(QtCore.QObject):
             cache.failed.connect(self.failed)
             self.members.append(cache)
         self._frames = {}
+        self._closed = False
+        self._wanted = []
+        self._published = None
         self._playhead, self._direction = 0, 1
         self._low, self._high, self._loop = 0, self.frame_count - 1, True
 
@@ -103,6 +106,7 @@ class CompositeCache(QtCore.QObject):
         self.set_parameters(parameters)
 
     def shutdown(self):
+        self._closed = True
         for member in self.members:
             member.shutdown()
         self._frames.clear()
@@ -141,39 +145,28 @@ class CompositeCache(QtCore.QObject):
             pairs = pairs[:2]
         return pairs
 
-    def _wanted(self):
-        frame, low, high = self._playhead, self._low, self._high
-        if self.mode == CACHE_OFF:
-            return [frame]
-        limit = (high - low + 1 if self.mode == CACHE_REGION else
-                 int(LOOKAHEAD_SECONDS * self.fps) + 1)
-        limit = max(1, min(limit, self.capacity - BEHIND_FRAMES, high - low + 1))
-        order, current = [], frame
-        for _ in range(limit):
-            order.append(current)
-            current += self._direction
-            if not low <= current <= high:
-                if not self._loop:
-                    break
-                current = low if current > high else high
-            if current == frame:
-                break
-        return order
+    def _publish(self):
+        state = (self.cached_ranges(), None)
+        if not self._closed and state != self._published:
+            self._published = state
+            self.changed.emit(*state)
 
     def _schedule(self):
-        wanted = self._wanted()
-        keep = set(wanted) | {self._playhead - self._direction * i
-                              for i in range(1, BEHIND_FRAMES + 1)}
-        if len(self._frames) > self.capacity:
-            for frame in sorted((f for f in self._frames if f not in keep),
-                                key=lambda f: -abs(f - self._playhead))[
-                                    :len(self._frames) - self.capacity]:
-                del self._frames[frame]
-        # Point every member at the first frame it needs and give it the
-        # local range it will play through.
-        first_needed = {}
-        spans = {}
-        for frame in wanted:
+        if self._closed:
+            return
+        self._wanted = planned_frames(
+            self._playhead, self._direction, self._low, self._high,
+            self.frame_count, self.fps, self.capacity, self.mode, self._loop)
+        keep = set(self._wanted)
+        for frame in self._frames.keys() - keep:
+            del self._frames[frame]
+        # Point the members at the moving record interval in one operation.
+        # Inactive clips release both their decoded frames and their decoder.
+        first_needed, spans = {}, {}
+        for frame in planned_frames(
+                self._playhead, self._direction, self._low, self._high,
+                self.frame_count, self.fps, self.capacity, self.mode,
+                self._loop, prefetch_only=True):
             for index, local in self._inputs(frame):
                 first_needed.setdefault(index, local)
                 low, high = spans.get(index, (local, local))
@@ -181,21 +174,20 @@ class CompositeCache(QtCore.QObject):
         for index, member in enumerate(self.members):
             if index in first_needed:
                 low, high = spans[index]
-                member.set_range(low, high, loop=False)
-                member.focus(first_needed[index], self._direction)
-        for frame in wanted:
-            if frame not in self._frames:
-                self._try_build(frame)
-        self.changed.emit(self.cached_ranges(),
-                          (wanted[0], wanted[-1]) if wanted else None)
+                member.focus_range(first_needed[index], self._direction, low, high)
+            else:
+                member.set_active(False)
+        self._member_ready(None)
 
     def _member_ready(self, _local):
-        built = False
-        for frame in self._wanted():
-            if frame not in self._frames and self._try_build(frame):
-                built = True
-        if built:
-            self.changed.emit(self.cached_ranges(), None)
+        if self._closed:
+            return
+        for frame in self._wanted:
+            if self._closed:
+                return
+            if frame not in self._frames:
+                self._try_build(frame)
+        self._publish()
 
     def _try_build(self, frame):
         pairs = self._inputs(frame)

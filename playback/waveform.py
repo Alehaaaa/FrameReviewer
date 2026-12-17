@@ -17,11 +17,6 @@ import math
 from ..core.qtcompat import QtCore, Signal
 from ..media.ffmpeg import configure_process
 
-try:
-    import numpy as _np
-except Exception:
-    _np = None
-
 SAMPLE_RATE = 1000
 MAX_BINS = 2000
 
@@ -136,6 +131,10 @@ class WaveformJob(QtCore.QObject):
     def _peaks(raw):
         if len(raw) < 4:
             return []
+        try:
+            import numpy as _np
+        except Exception:
+            _np = None
         if _np is not None:
             samples = _np.abs(_np.frombuffer(raw, dtype='<i2').astype('float32')) / 32768.0
             size = samples.size
