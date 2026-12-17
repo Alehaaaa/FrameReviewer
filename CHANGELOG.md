@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Show the tracker's measured inlier points on the exact tracked frame.
+  Canvas points are preview-only, with no synthetic markers on lost frames.
+- Detect new tracking corners in the selected region rather than scanning
+  the whole plate; reuse exact tracking positions on dense playback.
+
+- Pack movie thumbnail seeks into small batches and read only sampled
+  sequence stills. Cancel thumbnail and waveform work when the lane is hidden.
+- Move waveform peak reduction off Maya’s GUI thread and reuse painted lanes
+  between playhead updates instead of rebuilding them on every frame.
+
 - Speed up the Maya shelf command by loading OpenCV, Flow and export only
   when their tools are opened, and initializing Qt audio after picture.
 - Paint the viewer before restoring saved scene media. Resolve and probe the

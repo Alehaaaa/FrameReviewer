@@ -125,6 +125,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracked_centers = {}
         self.tracked_quads = {}
         self.tracked_quality = {}
+        self.tracked_feature_points = {}
+        self._track_point_flips = (False, False)
+        self._track_point_overlay_key = None
         self._stabilization_plan = None
         self.tracking_size = None
         self.tracking_base_size = None
@@ -1201,6 +1204,13 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'to follow; tracking locks onto the area around it and the crop '
             'moves with it.')
         tracker.addWidget(self.reference_point_cb)
+        self.show_track_points_cb = QtWidgets.QCheckBox('Show Tracking Points')
+        self.show_track_points_cb.setChecked(
+            self.settings.get_bool('tracking/show_points', True))
+        self.show_track_points_cb.setToolTip(
+            'Preview only. Green: accepted optical-flow points. Amber: detected reference points. '
+            'Lost or manually corrected frames have no measured points.')
+        tracker.addWidget(self.show_track_points_cb)
         self.tracking_lbl = QtWidgets.QLabel('No tracking')
         tracker.addWidget(self.tracking_lbl)
         self.tracking_unavailable_hint = hint(
@@ -1213,6 +1223,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.clear_track_btn.setEnabled(False)
             self.tracking_mode.setEnabled(False)
             self.reference_point_cb.setEnabled(False)
+            self.show_track_points_cb.setEnabled(False)
             self.tracking_lbl.setText('Tracking unavailable')
         self.tracking_mode.setToolTip(
             self.tracking_mode.toolTip() +
@@ -1589,6 +1600,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.clear_track_btn.clicked.connect(lambda: self._clear_tracking())
             self.correct_track_btn.clicked.connect(self._correct_current_track_frame)
             self.stabilize_view_cb.toggled.connect(self._set_stabilization_preview)
+            self.show_track_points_cb.toggled.connect(self._update_tracking_feature_points)
+            self.show_track_points_cb.toggled.connect(
+                lambda checked: self.settings.set('tracking/show_points', bool(checked)))
             self.reference_point_cb.toggled.connect(self._set_reference_point_enabled)
             self.surface.anchorChanged.connect(self._on_anchor_moved)
 
@@ -3941,12 +3955,22 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
     def _toggle_thumbnails(self, visible):
         self.timeline.set_thumbnails_visible(visible)
-        if visible and self.info is not None and not self._thumbs_ready:
+        if not visible and self.thumb_job.is_running():
+            self.thumb_job.cancel()
+            self.timeline.clear_thumbnails()
+            self._thumbs_ready = False
+            self._task_end('thumbs')
+        elif visible and self.info is not None and not self._thumbs_ready:
             self._request_thumbnails()
 
     def _toggle_waveform(self, visible):
         self.timeline.set_waveform_visible(visible)
-        if visible and self.info is not None and not self._waveform_ready:
+        if not visible and self.waveform_job.is_running():
+            self.waveform_job.cancel()
+            self.timeline.clear_waveform()
+            self._waveform_ready = False
+            self._task_end('waveform')
+        elif visible and self.info is not None and not self._waveform_ready:
             self._request_waveform()
 
     def _request_thumbnails(self):
@@ -4208,6 +4232,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracked_centers = data['centers']
         self.tracked_quads = data['quads']
         self.tracked_quality = data.get('quality', {})
+        # Old and restored tracks contain motion, not per-run diagnostic pixels.
+        self.tracked_feature_points = {}
+        self._update_tracking_feature_points()
         self.tracking_size = data['crop_size']
         self.tracking_base_size = data['base_size']
         self.tracking_offset = QtCore.QPointF(*data['offset'])
@@ -4257,6 +4284,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracked_centers = {}
         self.tracked_quads = {}
         self.tracked_quality = {}
+        self.tracked_feature_points = {}
+        self._update_tracking_feature_points()
         self.tracking_size = None
         self.tracking_base_size = None
         self.tracking_offset = QtCore.QPointF()
@@ -4272,6 +4301,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 self._schedule_scene_state_save()
 
     def _nearest_center(self, index):
+        if index in self.tracked_centers:
+            return self.tracked_centers[index]
         if not self.tracked_centers:
             return None
         keys = sorted(self.tracked_centers)
@@ -4286,6 +4317,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         return self.tracked_centers[key]
 
     def _nearest_quad(self, index):
+        if index in self.tracked_quads:
+            return self.tracked_quads[index]
         if not self.tracked_quads:
             return None
         key = min(self.tracked_quads, key=lambda number: abs(number - index))
@@ -4308,6 +4341,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 for x, y in quad]
 
     def _update_tracking_overlay(self):
+        self._update_tracking_feature_points()
         if not hasattr(self.surface, 'set_tracked_quad'):
             return
         if self.tracking_enabled and self.tracking_mode.currentData() != 1:
@@ -4315,6 +4349,32 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 self._transformed_quad(self.player.current_frame))
         else:
             self.surface.set_tracked_quad(None)
+
+    def _update_tracking_feature_points(self, _checked=None):
+        toggle = getattr(self, 'show_track_points_cb', None)
+        sink = getattr(self.surface, 'set_tracking_feature_points', None)
+        if toggle is None or sink is None:
+            return
+        frame = self.player.current_frame
+        measurement = self.tracked_quality.get(frame, {})
+        observation = (self.tracked_feature_points.get(frame)
+                       if self.tracking_enabled and toggle.isChecked()
+                       and measurement.get('status') in ('tracked', 'reference')
+                       and not measurement.get('lost') else None)
+        if observation is None:
+            if self._track_point_overlay_key is not None:
+                self._track_point_overlay_key = None
+                sink()
+            return
+        reference, points = observation
+        h, v = self._track_point_flips
+        mirror_h = h != getattr(self, '_current_flip_h', False)
+        mirror_v = v != getattr(self, '_current_flip_v', False)
+        key = frame, id(points), mirror_h, mirror_v
+        if key == self._track_point_overlay_key:
+            return
+        self._track_point_overlay_key = key
+        sink(points, reference, mirror_h, mirror_v)
 
     def _refresh_tracking_quality(self):
         """Show real per-frame tracking health, distinguishing held lost keys."""
@@ -4419,13 +4479,16 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _apply_tracked_crop(self):
         fallback = self.surface.crop()
         if fallback is None:
+            self._update_tracking_feature_points()
             return
         center = self._nearest_center(self.player.current_frame)
         if center is None:
+            self._update_tracking_feature_points()
             return
         w, h = self.tracking_size or (fallback[2], fallback[3])
-        quad = self._transformed_quad(self.player.current_frame)
-        if self.tracking_mode.currentData() != 1 and quad:
+        quad = (self._transformed_quad(self.player.current_frame)
+                if self.tracking_mode.currentData() != 1 else None)
+        if quad:
             cx = (min(p[0] for p in quad) + max(p[0] for p in quad)) / 2.0
             cy = (min(p[1] for p in quad) + max(p[1] for p in quad)) / 2.0
             w = int(utils.clamp(round(max(p[0] for p in quad) -
@@ -4456,6 +4519,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.clear_track_btn.setEnabled(False)
         self.tracking_mode.setEnabled(False)
         self.reference_point_cb.setEnabled(False)
+        self.show_track_points_cb.setEnabled(False)
         self.tracking_lbl.setText('Tracking unavailable')
         return False
 
@@ -4491,6 +4555,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.player.pause()
         self._cancel_tracking_job()
         self.tracked_quality = {}
+        self.tracked_feature_points = {}
+        self._update_tracking_feature_points()
         # A cancelled reader can finish after this window is gone.
         self._tracking_job = job
         job.progress.connect(
@@ -4565,6 +4631,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         self.tracked_centers = centers
         self.tracked_quads = quads or {}
+        job = self._tracking_job
+        self.tracked_feature_points = getattr(job, 'feature_points_by_frame', {})
+        self._track_point_flips = (bool(getattr(job, 'flip_h', False)),
+                                   bool(getattr(job, 'flip_v', False)))
         self.tracking_size = crop_size
         self.tracking_base_size = crop_size
         self.tracking_offset = QtCore.QPointF()

@@ -1,24 +1,17 @@
 # -*- coding: utf-8 -*-
 """Progressive, frame-spaced thumbnails without full-file decoding.
 
-Movie thumbnails are extracted with keyframe-accurate fast seeks
-(``-noaccurate_seek``), so FFmpeg lands on the nearest keyframe instead of
-decoding forward to an exact timestamp -- the dominant cost on long-GOP codecs.
-A small pool of single-frame extractions runs concurrently so the strip fills in
-parallel rather than one blocking seek at a time, while each process stays
-``-threads 1`` so the work cannot swamp the active playback decoder. Long movies
-are still never decoded in their entirety just to draw a small strip.
-
-Image-sequence thumbnails decode at reduced size through ``QImageReader`` (so
-libjpeg/libpng produce a small image directly instead of a full-resolution
-decode plus downscale) and route EXR frames through the dedicated reader, which
-Qt cannot open on its own.
+Movie thumbnails use bounded parallel keyframe seeks, packed into up
+to four cells in one FFmpeg contact strip. Old builds without the pack
+filter fall back to individual seeks. Sequence thumbnails read only the
+sampled frames and obey the displayed hole policy.
 
 A few completed strips are cached in memory and keyed by media identity +
 timeline geometry.
 """
 from __future__ import absolute_import
 
+import bisect
 import collections
 import os
 import threading
@@ -26,7 +19,7 @@ import threading
 from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import configure_process
 from ..media.background import LatestMediaWork
-from .cache import read_image
+from .cache import placeholder_image, read_image
 
 
 def _default_concurrency():
@@ -34,7 +27,7 @@ def _default_concurrency():
         cpus = os.cpu_count() or 2
     except Exception:
         cpus = 2
-    return max(1, min(4, cpus))
+    return max(1, min(2, cpus))
 
 
 def _stamp(path):
@@ -48,21 +41,38 @@ def _stamp(path):
 def _sequence_strip(request, cancelled):
     info, count, height, ffmpeg, known_keys = request
     files = info.sequence_files
-    stamps = []
-    for path in files:
+    numbers = getattr(info, 'frame_numbers', ())
+    existing = getattr(info, 'sequence_source_frames', ())
+    policy = getattr(info, 'missing_policy', 'skip')
+    expanded = (policy != 'skip' and len(numbers) == info.frame_count and
+                len(existing) == len(files))
+    paths = []
+    for ordinal in range(count):
         if cancelled.is_set():
             return None
-        stamps.append(_stamp(path))
-    key = (tuple(stamps), count, height)
+        index = min(info.frame_count - 1, int((ordinal + .5) * info.frame_count / count))
+        if expanded:
+            pos = bisect.bisect_left(existing, numbers[index])
+            if pos < len(existing) and existing[pos] == numbers[index]:
+                path = files[pos]
+            elif policy == 'hold':
+                path = files[max(0, pos - 1)]
+            else:
+                path = None
+        else:
+            path = files[min(len(files) - 1, index)]
+        paths.append(path)
+    # Only pixels that this strip actually samples can change its output.
+    key = (tuple(_stamp(path) if path else None for path in paths), count, height, policy)
     if key in known_keys:
         return key, []
     width = max(2, min(256, int(round(info.width * height / max(1, info.height)))))
     images = []
-    for ordinal in range(count):
+    for ordinal, path in enumerate(paths):
         if cancelled.is_set():
             return None
-        index = min(len(files) - 1, int((ordinal + .5) * len(files) / count))
-        image = read_image(files[index], (width, height), ffmpeg)
+        image = (read_image(path, (width, height), ffmpeg) if path else
+                 placeholder_image(policy, (width, height)))
         if not image.isNull():
             images.append((ordinal, image))
     return key, images
@@ -87,17 +97,23 @@ class ThumbnailStripJob(QtCore.QObject):
         self._cache = collections.OrderedDict()
         self._info = None
         self._count = 0
-        self._next_ordinal = 0     # next movie sample to launch
-        self._active = {}          # QProcess -> ordinal, movies in flight
+        self._waiting = collections.deque()
+        self._active = {}          # QProcess -> packed ordinals, movies in flight
         self._height = 36
+        self._width = 64
         self._key = None
 
     def request(self, info, count, thumb_h):
         self.cancel()
         self._info = info
-        self._count = max(2, int(count))
-        self._height = max(24, int(thumb_h))
-        self._next_ordinal = 0
+        self._count = max(1, min(32, int(count), info.frame_count))
+        self._height = max(24, min(144, int(thumb_h))) // 2 * 2
+        self._width = max(2, min(256, round(info.width * self._height / max(1, info.height)))) // 2 * 2
+        # Multiple 4K decoders reserve far more native surfaces than HD.
+        group = 2 if info.width * info.height > 4_000_000 else 4
+        self._waiting = collections.deque(
+            tuple(range(i, min(i + group, self._count)))
+            for i in range(0, self._count, group))
         self._entries = []
         if info.is_sequence:
             self._key = None
@@ -150,40 +166,61 @@ class ThumbnailStripJob(QtCore.QObject):
             self._finish()
 
     def _launch_next_movie(self):
-        if self._info is None or self._next_ordinal >= self._count:
+        if self._info is None or not self._waiting:
             return
-        ordinal = self._next_ordinal
-        self._next_ordinal += 1
+        ordinals = self._waiting.popleft()
         info = self._info
-        seconds = (ordinal + .5) * info.duration / self._count
         proc = configure_process(QtCore.QProcess(QtCore.QCoreApplication.instance()))
         token = self._generation
-        proc.finished.connect(lambda *_: self._movie_done(proc, ordinal, token))
-        proc.errorOccurred.connect(lambda *_: self._movie_error(proc, ordinal, token))
+        proc.finished.connect(lambda *_: self._movie_done(proc, token))
+        proc.errorOccurred.connect(lambda *_: self._movie_error(proc, token))
         proc.finished.connect(proc.deleteLater)
         proc.setProgram(self._ffmpeg)
-        # ``-noaccurate_seek`` lands on the nearest keyframe before the input is
-        # opened, skipping the forward decode an accurate seek would perform.
-        proc.setArguments([
-            '-hide_banner', '-loglevel', 'error', '-nostdin',
-            '-noaccurate_seek', '-ss', '{:.6f}'.format(seconds), '-i', info.path,
-            '-threads', '1', '-an', '-frames:v', '1',
-            '-vf', 'scale=-2:{}'.format(self._height),
-            '-f', 'image2pipe', '-vcodec', 'mjpeg', '-q:v', '5', 'pipe:1'])
-        self._active[proc] = ordinal
+        args = ['-hide_banner', '-loglevel', 'error', '-nostdin',
+                '-filter_threads', '1', '-filter_complex_threads', '1']
+        for ordinal in ordinals:
+            frame = min(info.frame_count - 1, int((ordinal + .5) * info.frame_count / self._count))
+            args += ['-threads', '1', '-noaccurate_seek', '-ss',
+                     '{:.6f}'.format(frame / info.fps), '-i', info.path]
+        scale = 'scale={}:{}:flags=fast_bilinear,setsar=1'.format(self._width, self._height)
+        if len(ordinals) == 1:
+            args += ['-map', '0:v:0', '-vf', scale]
+        else:
+            stages = ['[{}:v:0]trim=end_frame=1,setpts=PTS-STARTPTS,{}[t{}]'.format(i, scale, i)
+                      for i in range(len(ordinals))]
+            stages.append(''.join('[t{}]'.format(i) for i in range(len(ordinals))) +
+                          'xstack=inputs={}:layout={}:shortest=1[out]'.format(
+                              len(ordinals), '|'.join('{}_0'.format(i * self._width)
+                                                      for i in range(len(ordinals)))))
+            args += ['-filter_complex', ';'.join(stages), '-map', '[out]']
+        args += ['-an', '-sn', '-dn', '-frames:v', '1', '-threads', '1',
+                 '-c:v', 'mjpeg', '-pix_fmt', 'yuvj420p', '-q:v', '5',
+                 '-f', 'image2pipe', 'pipe:1']
+        proc.setArguments(args)
+        self._active[proc] = ordinals
         proc.start()
 
-    def _movie_done(self, proc, ordinal, token):
+    def _movie_done(self, proc, token):
         if token != self._generation or proc not in self._active:
             return
-        del self._active[proc]
+        ordinals = self._active.pop(proc)
         data = bytes(proc.readAllStandardOutput())
-        pixmap = QtGui.QPixmap()
-        if data and pixmap.loadFromData(data, 'JPG') and not pixmap.isNull():
-            self._publish(ordinal, pixmap)
+        mosaic = QtGui.QPixmap()
+        valid = (proc.exitCode() == 0 and data and mosaic.loadFromData(data, 'JPG')
+                 and mosaic.width() == self._width * len(ordinals)
+                 and mosaic.height() == self._height)
+        if valid:
+            for n, ordinal in enumerate(ordinals):
+                if token != self._generation:
+                    return
+                self._publish(ordinal, mosaic.copy(n * self._width, 0,
+                                                   self._width, self._height))
+        elif len(ordinals) > 1:
+            # Partial/corrupt pack or older FFmpeg: only retry these cells.
+            self._waiting.extendleft((ordinal,) for ordinal in reversed(ordinals))
         self._advance_movies()
 
-    def _movie_error(self, proc, ordinal, token):
+    def _movie_error(self, proc, token):
         if token != self._generation or proc not in self._active:
             return
         if proc.error() == QtCore.QProcess.FailedToStart:
@@ -193,7 +230,7 @@ class ThumbnailStripJob(QtCore.QObject):
 
     def _advance_movies(self):
         self._launch_next_movie()
-        if not self._active and self._next_ordinal >= self._count:
+        if not self._active and not self._waiting:
             self._finish()
 
     # -- shared ------------------------------------------------------------
@@ -203,12 +240,15 @@ class ThumbnailStripJob(QtCore.QObject):
 
     def _finish(self):
         self._seq_timer.stop()
-        if self._key is not None:
+        if self._key is not None and len(self._entries) == self._count:
             self._cache[self._key] = list(self._entries)
             self._cache.move_to_end(self._key)
             while len(self._cache) > 4:
                 self._cache.popitem(last=False)
         self.finished.emit()
+
+    def is_running(self):
+        return bool(self._active) or self._seq_timer.isActive()
 
     def cancel(self, wait=False):
         self._generation += 1
@@ -221,6 +261,7 @@ class ThumbnailStripJob(QtCore.QObject):
         procs = list(self._active)
         self._active = {}
         self._info = None
+        self._waiting.clear()
         self._entries = []
         for proc in procs:
             try:

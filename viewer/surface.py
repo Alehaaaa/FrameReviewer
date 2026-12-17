@@ -90,6 +90,59 @@ class _AnchorItem(QtWidgets.QGraphicsItem):
 DROP_EXTS = ('.frsession', '.json')
 
 
+
+class _TrackingPointsItem(QtWidgets.QGraphicsItem):
+    """One read-only scene item paints all tracked image features at once."""
+
+    def __init__(self, surface):
+        super().__init__()
+        self._surface = surface
+        self._points = QtGui.QPolygonF()
+        self._bounds = QtCore.QRectF()
+        self._reference = False
+        self.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+        self.setAcceptHoverEvents(False)
+        self.setZValue(37)
+        self.hide()
+
+    def boundingRect(self):
+        return self._bounds
+
+    def set_points(self, points, reference=False, padding=8.0):
+        self.prepareGeometryChange()
+        self._points = QtGui.QPolygonF(points)
+        self._reference = reference
+        self._bounds = (self._points.boundingRect().adjusted(-padding, -padding, padding, padding)
+                        if self._points else QtCore.QRectF())
+        self.setVisible(bool(self._points))
+        self.update()
+
+    def clear(self):
+        if self._points:
+            self.set_points([])
+
+    def paint(self, painter, option, widget=None):
+        scrub = self._surface._scrub_preview
+        if not self._points or (scrub is not None and scrub.isVisible()):
+            return
+        painter.save()
+        try:
+            outline = QtGui.QPen(QtGui.QColor(0, 0, 0, 175))
+            outline.setCosmetic(True)
+            outline.setWidth(6)
+            outline.setCapStyle(QtCore.Qt.RoundCap)
+            painter.setPen(outline)
+            painter.drawPoints(self._points)
+            ink = QtGui.QColor('#f2c371' if self._reference else '#66edb9')
+            inner = QtGui.QPen(ink)
+            inner.setCosmetic(True)
+            inner.setWidth(3)
+            inner.setCapStyle(QtCore.Qt.RoundCap)
+            painter.setPen(inner)
+            painter.drawPoints(self._points)
+        finally:
+            painter.restore()
+
 def dropped_paths(event):
     """Local media files, folders, sessions and notes carried by a drag."""
     mime = event.mimeData()
@@ -262,6 +315,8 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.scene().addItem(self._eraser_cursor)
 
         # Tracking reference point, stored as a fraction of the crop rect.
+        self._tracking_points = _TrackingPointsItem(self)
+        self.scene().addItem(self._tracking_points)
         self._anchor_enabled = False
         self._anchor_fraction = (0.5, 0.5)
         self._anchor = _AnchorItem()
@@ -368,6 +423,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
 
     # -- media geometry / display ----------------------------------------
     def set_native_size(self, width, height):
+        self._tracking_points.clear()
         self._stabilization_shift = None
         self._stabilization_origin = None
         self._native = QtCore.QSizeF(width, height)
@@ -523,6 +579,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.clear_scrub_preview()
         self.frame_item.setPixmap(QtGui.QPixmap())
         self.set_tracked_quad(None)
+        self._tracking_points.clear()
         self.set_crop(None)
         self.clear_drawings()
 
@@ -715,6 +772,20 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._crop.setVisible(visible and self._has_crop)
         self._place_anchor()
         self._tracked_quad.setVisible(visible and len(self._tracked_quad.polygon()) == 4)
+
+    def set_tracking_feature_points(self, points=None, reference=False,
+                                    mirror_h=False, mirror_v=False):
+        """Draw exact-frame LK points in the native scene; no interaction or export."""
+        if points is None or not len(points):
+            self._tracking_points.clear()
+            return
+        width, height = self._native.width(), self._native.height()
+        poly = [
+            QtCore.QPointF(width - float(x) if mirror_h else float(x),
+                           height - float(y) if mirror_v else float(y))
+            for x, y in points
+        ]
+        self._tracking_points.set_points(poly, reference, max(8.0, self._scene_units(4.0)))
 
     def set_tracked_quad(self, points_or_none):
         """Show a tracking quadrilateral in post-flip native-pixel coordinates.

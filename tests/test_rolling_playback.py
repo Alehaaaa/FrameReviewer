@@ -91,7 +91,7 @@ class RealPlaybackTests(unittest.TestCase):
                           for i in range(480))
         subprocess.run([FFMPEG, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
                         '-s', '96x54', '-r', '24', '-i', 'pipe:0', '-f', 'lavfi',
-                        '-i', 'sine=sample_rate=48000:duration=20.3', '-c:v', 'ffv1',
+                        '-i', 'sine=frequency=9500:sample_rate=48000:duration=20.3', '-c:v', 'ffv1',
                         '-pix_fmt', 'bgr0', '-c:a', 'pcm_s16le', cls.path],
                        env=media_environment(), input=frames, check=True, timeout=30)
         cls.info = probe(FFPROBE, QtGui.QImageReader, cls.path)
@@ -219,6 +219,96 @@ class RealPlaybackTests(unittest.TestCase):
         self.assertFalse(cache.members[0]._active)
         self.assertEqual(cache.members[0].cached_ranges(), [])
         self.assertFalse(cache.has(40))
+
+    def test_movie_thumbnail_pack_publishes_all_cells_and_reuses_them(self):
+        from framereviewer.playback.thumbnails import ThumbnailStripJob
+        job = ThumbnailStripJob(FFMPEG, concurrency=2)
+        self.addCleanup(job.cancel, True)
+        tiles, done = {}, []
+        job.produced.connect(lambda index, tile: tiles.update({index: tile}))
+        job.finished.connect(lambda: done.append(len(tiles)))
+        job.request(self.info, 11, 36)  # includes a partial final group
+        self.until(lambda: bool(done))
+        self.assertEqual(done, [11])
+        self.assertEqual(set(tiles), set(range(11)))
+        self.assertTrue(all(tile.width() == 64 and tile.height() == 36
+                            for tile in tiles.values()))
+        tiles.clear()
+        job.request(self.info, 11, 36)
+        self.assertEqual(done, [11, 11])  # warm strip needs no new process
+
+    def test_waveform_keeps_audible_high_frequency_audio_off_gui_thread(self):
+        from framereviewer.playback.waveform import WaveformJob
+        from unittest.mock import patch
+        import threading
+        worker_thread, done = [], []
+        original = WaveformJob._peaks
+        def reduce(raw):
+            worker_thread.append(threading.current_thread())
+            return original(raw)
+        with patch.object(WaveformJob, '_peaks', staticmethod(reduce)):
+            job = WaveformJob(FFMPEG)
+            self.addCleanup(job.cancel, True)
+            job.ready.connect(done.append)
+            job.request(self.path, self.info.duration)
+            self.until(lambda: bool(done))
+            self.assertTrue(max(done[0]) > .5)
+            self.assertNotEqual(worker_thread[0], threading.current_thread())
+            job.request(self.path, self.info.duration)
+            self.assertEqual(len(worker_thread), 1)
+            self.assertEqual(done[0], done[1])
+
+    def test_waveform_uses_selected_stream_and_does_not_cancel_antiphase_audio(self):
+        from framereviewer.playback.waveform import WaveformJob
+        with tempfile.TemporaryDirectory() as folder:
+            media = str(Path(folder) / 'tracks.mka')
+            subprocess.run(
+                [FFMPEG, '-v', 'error', '-f', 'lavfi', '-i',
+                 'aevalsrc=0.25*sin(2*PI*9500*t)|-0.25*sin(2*PI*9500*t):s=48000:d=0.6',
+                 '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=mono:d=0.6',
+                 '-map', '0:a', '-map', '1:a', '-c:a', 'pcm_s16le', media],
+                check=True, timeout=15, env=media_environment())
+            job = WaveformJob(FFMPEG)
+            values = []
+            job.ready.connect(values.append)
+            try:
+                job.request(media, .6, stream_index=0, delay_ms=120)
+                self.until(lambda: bool(values))
+                self.assertLess(max(values[0][:80]), .001)
+                self.assertGreater(max(values[0][160:]), .8)
+                job.request(media, .6, stream_index=1)
+                self.until(lambda: len(values) == 2)
+                self.assertEqual(max(values[1]), 0)
+            finally:
+                job.cancel(wait=True)
+
+    def test_repeated_timeline_paints_reuse_lanes_until_zoom_or_data_change(self):
+        from framereviewer.viewer.timeline import MarkedTimelineSlider
+        widget = MarkedTimelineSlider()
+        self.addCleanup(widget.close)
+        widget.resize(600, 110)
+        widget.set_frame_count(480, 24)
+        widget.set_waveform([.1, .6, .3, .7, .2] * 40)
+        widget.begin_thumbnails(2, 36)
+        tile = QtGui.QPixmap(64, 36)
+        tile.fill(QtGui.QColor('#9040aa'))
+        widget.add_thumbnail(0, tile)
+        widget.end_thumbnails()
+        dst = QtGui.QPixmap(widget.size())
+        widget.render(dst)
+        wave_key = widget._wave_layer[1].cacheKey()
+        strip_key = widget._thumbnail_layer[1].cacheKey()
+        widget.set_frame(70)
+        widget.render(dst)
+        self.assertEqual(widget._wave_layer[1].cacheKey(), wave_key)
+        self.assertEqual(widget._thumbnail_layer[1].cacheKey(), strip_key)
+        widget.add_thumbnail(1, tile)
+        widget.render(dst)
+        self.assertEqual(widget._wave_layer[1].cacheKey(), wave_key)
+        self.assertNotEqual(widget._thumbnail_layer[1].cacheKey(), strip_key)
+        widget.zoom_by(2, anchor=250)
+        widget.render(dst)
+        self.assertNotEqual(widget._wave_layer[1].cacheKey(), wave_key)
 
     def test_temporary_jpeg_index_reads_exact_ordinals_and_closes(self):
         from framereviewer.playback.scrub_index import ScrubIndex, MAX_BYTES

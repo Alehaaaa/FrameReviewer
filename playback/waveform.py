@@ -16,6 +16,7 @@ import math
 
 from ..core.qtcompat import QtCore, Signal
 from ..media.ffmpeg import configure_process
+from ..media.background import LatestMediaWork
 
 SAMPLE_RATE = 1000
 MAX_BINS = 2000
@@ -30,6 +31,12 @@ class WaveformJob(QtCore.QObject):
         self._proc = None
         self._key = None
         self._cache = collections.OrderedDict()
+        self._generation = 0
+        self._peak_worker = LatestMediaWork(
+            lambda raw, _: WaveformJob._peaks(raw))
+        self._peak_timer = QtCore.QTimer(self)
+        self._peak_timer.setInterval(8)
+        self._peak_timer.timeout.connect(self._finish_peaks)
 
     def request(self, source, duration, stream_index=0, delay_ms=0):
         """Generate the selected soundtrack's peaks on VIDEO record time.
@@ -59,21 +66,18 @@ class WaveformJob(QtCore.QObject):
             self._cache.move_to_end(self._key)
             self.ready.emit(cached)
             return
-        # Cap decoded PCM to ~1 MB for typical long clips.
-        sample_rate = max(80, min(SAMPLE_RATE, int(500000 / max(1.0, duration))))
+        # Keep the whole recording, including very long sources, within a
+        # predictable PCM budget without truncating the tail.
+        sample_rate = max(4, min(SAMPLE_RATE, int(500000 / max(1.0, duration))))
         proc = configure_process(QtCore.QProcess(QtCore.QCoreApplication.instance()))
         proc.finished.connect(lambda *_: self._finished(proc))
         proc.errorOccurred.connect(lambda *_: self._failed(proc))
         proc.setProgram(self._ffmpeg)
-        # Normalize all channel layouts to one *visualization* channel before
-        # the delay filter. `-ac 1` by itself is an output option and may be
-        # applied AFTER an `adelay` filter to only channel zero.
-        # Rectify at the source sample rate before low-rate visualization.
-        # Downsampling the raw waveform first aliases high-frequency tones
-        # (e.g. a 500 Hz signal sampled at 1000 Hz can appear silent), which
-        # would render a false blank waveform for actual audible material.
-        effects = ['aformat=channel_layouts=mono',
-                   'aeval=abs(val(0))', 'asetpts=PTS-STARTPTS']
+        # Rectify each channel before mixing or resampling: opposite-phase
+        # stereo must not display as silence, nor should high tones alias to
+        # zero in a low-rate visualization. This does not change audio output.
+        effects = ['aeval=abs(val(ch))',
+                   'aformat=channel_layouts=mono', 'asetpts=PTS-STARTPTS']
         if delay_ms < 0:
             effects += ['atrim=start={:.6f}'.format(-delay_ms / 1000.),
                         'asetpts=PTS-STARTPTS']
@@ -83,7 +87,7 @@ class WaveformJob(QtCore.QObject):
             effects.append('adelay={}'.format(delay_ms))
         effects += ['apad', 'atrim=duration={:.6f}'.format(duration)]
         proc.setArguments([
-            '-v', 'error', '-nostdin', '-i', source,
+            '-v', 'error', '-nostdin', '-threads', '1', '-filter_threads', '1', '-i', source,
             '-map', '0:a:{}'.format(stream_index), '-vn', '-threads', '1',
             '-ac', '1', '-ar', str(sample_rate), '-af', ','.join(effects),
             '-f', 's16le', 'pipe:1'])
@@ -119,7 +123,21 @@ class WaveformJob(QtCore.QObject):
         if not success:
             self.ready.emit([])
             return
-        peaks = self._peaks(raw)
+        self._peak_worker.submit(self._generation, raw, None)
+        self._peak_timer.start()
+
+    def _finish_peaks(self):
+        result, running = self._peak_worker.poll()
+        if not running:
+            self._peak_timer.stop()
+        if result is None:
+            return
+        token, peaks, error = result
+        if token != self._generation:
+            return
+        if error is not None:
+            self.ready.emit([])
+            return
         if self._key is not None:
             self._cache[self._key] = peaks
             self._cache.move_to_end(self._key)
@@ -131,48 +149,31 @@ class WaveformJob(QtCore.QObject):
     def _peaks(raw):
         if len(raw) < 4:
             return []
-        try:
-            import numpy as _np
-        except Exception:
-            _np = None
-        if _np is not None:
-            samples = _np.abs(_np.frombuffer(raw, dtype='<i2').astype('float32')) / 32768.0
-            size = samples.size
-            if size == 0:
-                return []
-            bins = int(min(MAX_BINS, max(64, size)))
-            edges = _np.linspace(0, size, bins + 1).astype('int64')
-            peaks = _np.empty(bins, dtype='float32')
-            for i in range(bins):
-                lo, hi = int(edges[i]), max(int(edges[i]) + 1, int(edges[i + 1]))
-                peaks[i] = samples[lo:hi].max()
-            norm = max(0.05, float(_np.percentile(peaks, 98)))
-            return [min(1.0, float(p) / norm) for p in peaks]
-
         samples = array.array('h')
         samples.frombytes(raw[:len(raw) - (len(raw) % 2)])
         if sys.byteorder == 'big':
             samples.byteswap()
         size = len(samples)
-        if size == 0:
-            return []
-        bins = int(min(MAX_BINS, max(64, size)))
+        bins = min(MAX_BINS, size)
+        view = memoryview(samples)
         peaks = []
         for i in range(bins):
-            lo = size * i // bins
-            hi = max(lo + 1, size * (i + 1) // bins)
-            top = 0
-            for j in range(lo, hi):
-                value = samples[j]
-                value = -value if value < 0 else value
-                if value > top:
-                    top = value
-            peaks.append(top / 32768.0)
+            # The FFmpeg filter rectifies audio before resampling; retain
+            # negative extrema too for compatibility with callers supplying PCM.
+            chunk = view[size * i // bins:size * (i + 1) // bins]
+            peaks.append(max(max(chunk), -min(chunk)) / 32768.0)
         ordered = sorted(peaks)
         norm = max(0.05, ordered[int(0.98 * (len(ordered) - 1))])
         return [min(1.0, p / norm) for p in peaks]
 
+    def is_running(self):
+        return self._proc is not None or self._peak_timer.isActive()
+
     def cancel(self, wait=False):
+        self._generation += 1
+        self._peak_timer.stop()
+        if wait:
+            self._peak_worker.close()
         proc = self._proc
         self._proc = None
         self._key = None

@@ -38,6 +38,9 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self._in = 0
         self._out = 0
         self._peaks = []
+        self._wave_layer = (None, None)
+        self._thumbnail_layer = (None, None)
+        self._thumb_revision = 0
         self._waveform_exact_record = False
         self._markers = set()
         self._annotation_frames = {}  # frame -> most prominent note color
@@ -103,11 +106,13 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
                  2.0 * padded[i + 3] + padded[i + 4]) / 9.0
                 for i in range(len(values))
             ]
+        self._wave_layer = (None, None)
         self._peaks = values
         self._waveform_exact_record = bool(exact_record and values)
         self.update()
 
     def clear_waveform(self):
+        self._wave_layer = (None, None)
         self._peaks = []
         self._waveform_exact_record = False
         self.update()
@@ -173,6 +178,7 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self.update()
 
     def begin_thumbnails(self, total, thumb_h):
+        self._thumb_revision += 1
         self._thumbs = {}
         self._thumb_total = max(1, total)
         self._thumb_h = max(24, int(thumb_h))
@@ -180,15 +186,18 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self._relayout()
 
     def add_thumbnail(self, ordinal, pixmap):
+        self._thumb_revision += 1
         self._thumbs[int(ordinal)] = pixmap
         self.update()
 
     def end_thumbnails(self):
+        self._thumb_revision += 1
         """Mark the strip complete so the lane returns to full brightness."""
         self._thumbs_loading = False
         self.update()
 
     def clear_thumbnails(self):
+        self._thumb_revision += 1
         self._thumbs = {}
         self._thumb_total = 0
         self._thumbs_loading = False
@@ -309,7 +318,32 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self._paint_playhead(painter)
         painter.end()
 
+    def _draw_lane(self, painter, rect, field, content_key, render):
+        """Rasterize static lanes once per change, not at every playhead tick."""
+        ratio = self.devicePixelRatioF()
+        key = (rect.width(), rect.height(), ratio, self._count,
+               self._view_start, self._view_end, content_key)
+        cached_key, image = getattr(self, field)
+        if key != cached_key:
+            image = QtGui.QPixmap(max(1, int(math.ceil(rect.width() * ratio))),
+                                  max(1, int(math.ceil(rect.height() * ratio))))
+            image.setDevicePixelRatio(ratio)
+            image.fill(QtCore.Qt.transparent)
+            layer = QtGui.QPainter(image)
+            layer.setRenderHint(QtGui.QPainter.Antialiasing, True)
+            render(layer, QtCore.QRect(0, 0, rect.width(), rect.height()))
+            layer.end()
+            setattr(self, field, (key, image))
+        painter.drawPixmap(rect.topLeft(), image)
+
     def _paint_thumbs(self, painter, rect):
+        self._draw_lane(painter, rect, '_thumbnail_layer',
+                        self._thumb_revision, self._render_thumbs)
+
+    def _paint_wave(self, painter, rect):
+        self._draw_lane(painter, rect, '_wave_layer', None, self._render_wave)
+
+    def _render_thumbs(self, painter, rect):
         painter.fillRect(rect, QtGui.QColor(style.THUMB_FRAME))
         inner = self._inner_width()
         for ordinal, pixmap in self._thumbs.items():
@@ -342,7 +376,7 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
             veil.setAlpha(120)
             painter.fillRect(rect, veil)
 
-    def _paint_wave(self, painter, rect):
+    def _render_wave(self, painter, rect):
         painter.fillRect(rect, QtGui.QColor(style.TRACK))
         if not self._peaks:
             return
