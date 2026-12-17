@@ -3412,6 +3412,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             no_buttons = no_buttons or options.NoButtons
             non_native = non_native or options.DontUseNativeDialog
         self.draw_color_picker.setOptions(no_buttons | non_native)
+        # Switching the native dialog off creates a new editor. Seed its
+        # value afterward from the already-restored brush preference.
+        self.draw_color_picker.setCurrentColor(self._draw_color)
         color_widget_action = QtWidgets.QWidgetAction(self.draw_color_menu)
         color_widget_action.setDefaultWidget(self.draw_color_picker)
         self.draw_color_menu.addAction(color_widget_action)
