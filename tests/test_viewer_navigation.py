@@ -110,19 +110,26 @@ class ViewerNavigationTests(unittest.TestCase):
 
     def test_f_shortcut_fits_inside_reviewer_window(self):
         from importlib import import_module
-        from framereviewer.app.window import FrameReviewerWindow
+        from unittest.mock import patch
+        from framereviewer.app import scene_state, window as window_module
         from framereviewer.core.qtcompat import BINDING
         qtest = import_module(BINDING + '.QtTest').QTest
-        window = FrameReviewerWindow()
-        try:
-            window.show()
-            window.activateWindow()
-            window.surface.setFocus()
-            self.app.processEvents()
-            window.surface.set_native_size(800, 600)
-            window.surface.zoom_by(3)
-            self.assertTrue(window.surface._is_zoomed())
-            qtest.keyClick(window.surface, QtCore.Qt.Key_F)
-            self.assertFalse(window.surface._is_zoomed())
-        finally:
-            window.close()
+        reviewer = window_module.FrameReviewerWindow
+        # The unit suite can import Autodesk bindings without initializing
+        # Maya's scene engine. Never register native callbacks in that state.
+        with patch.object(scene_state, 'om', None), patch.object(scene_state, 'cmds', None), \
+                patch.object(window_module, 'cmds', None), \
+                patch.object(reviewer, 'setVisible', QtWidgets.QDialog.setVisible):
+            window = reviewer()
+            try:
+                QtWidgets.QDialog.show(window)
+                window.activateWindow()
+                window.surface.setFocus()
+                self.app.processEvents()
+                window.surface.set_native_size(800, 600)
+                window.surface.zoom_by(3)
+                self.assertTrue(window.surface._is_zoomed())
+                qtest.keyClick(window.surface, QtCore.Qt.Key_F)
+                self.assertFalse(window.surface._is_zoomed())
+            finally:
+                window.close()

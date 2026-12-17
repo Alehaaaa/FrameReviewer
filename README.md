@@ -838,6 +838,11 @@ initialize on first use. When a Maya scene has saved review media, the viewer
 paints first and resolves/probes the saved source in the background. Automatic
 restoration still does not add the source to Open Recent.
 
+In the viewer, scroll to scrub frames, **Ctrl/Cmd + scroll** to zoom
+around the pointer, **F** to fit and recenter, and drag with the middle mouse
+button to pan. **Shift + scroll** scrubs in ten-frame steps. The timeline
+keeps its own zoom controls.
+
 In **Track**, select **1 Point (Position)**, **2 Points (Rotation / Scale)**,
 **3 Points (Affine)** or **4 Points (Perspective)**. With **Place tracking
 points** enabled, drag the numbered handles onto distinct, high-contrast
