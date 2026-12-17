@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Pack movie thumbnail seeks into small batches and read only sampled
+  sequence stills. Cancel thumbnail and waveform work when the lane is hidden.
+- Move waveform peak reduction off Maya’s GUI thread and reuse painted lanes
+  between playhead updates instead of rebuilding them on every frame.
+
 - Speed up the Maya shelf command by loading OpenCV, Flow and export only
   when their tools are opened, and initializing Qt audio after picture.
 - Paint the viewer before restoring saved scene media. Resolve and probe the

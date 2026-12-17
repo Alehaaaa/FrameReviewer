@@ -3941,12 +3941,22 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
     def _toggle_thumbnails(self, visible):
         self.timeline.set_thumbnails_visible(visible)
-        if visible and self.info is not None and not self._thumbs_ready:
+        if not visible and self.thumb_job.is_running():
+            self.thumb_job.cancel()
+            self.timeline.clear_thumbnails()
+            self._thumbs_ready = False
+            self._task_end('thumbs')
+        elif visible and self.info is not None and not self._thumbs_ready:
             self._request_thumbnails()
 
     def _toggle_waveform(self, visible):
         self.timeline.set_waveform_visible(visible)
-        if visible and self.info is not None and not self._waveform_ready:
+        if not visible and self.waveform_job.is_running():
+            self.waveform_job.cancel()
+            self.timeline.clear_waveform()
+            self._waveform_ready = False
+            self._task_end('waveform')
+        elif visible and self.info is not None and not self._waveform_ready:
             self._request_waveform()
 
     def _request_thumbnails(self):

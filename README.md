@@ -838,6 +838,14 @@ initialize on first use. When a Maya scene has saved review media, the viewer
 paints first and resolves/probes the saved source in the background. Automatic
 restoration still does not add the source to Open Recent.
 
+Movie thumbnails load as small batches of keyframe samples rather than one
+decoder process per tile. Image-sequence strips only touch sampled files and
+follow the chosen missing-frame policy. Waveform extraction and peak reduction
+run outside Maya’s GUI thread, and hidden lanes stop unfinished jobs. The
+waveform rectifies individual channels before mixing so out-of-phase stereo
+still produces a visible envelope; this does not change the playback sound.
+Both lanes reuse their painted image between playhead updates.
+
 Playback caches decoded pictures, not the full timeline. Look-Ahead is the
 default. It keeps up to four seconds (96 frames maximum, with less retained
 when the RAM budget requires it), with roughly one quarter behind the
