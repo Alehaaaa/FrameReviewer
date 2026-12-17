@@ -29,18 +29,32 @@ QShortcut = QtGui.QShortcut if hasattr(QtGui, 'QShortcut') else QtWidgets.QShort
 # keys every difference off this one flag.
 IS_QT5 = QtCore.qVersion().startswith('5.')
 
-HAVE_MULTIMEDIA = False
-QMediaPlayer = QAudioOutput = QMediaContent = None
-QVideoSink = QVideoFrame = QAbstractVideoSurface = QAbstractVideoBuffer = None
-try:
-    if BINDING == 'PySide6':
-        from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput, QVideoSink, QVideoFrame
-    else:
-        from PySide2.QtMultimedia import (QMediaPlayer, QMediaContent, QVideoFrame,
-                                          QAbstractVideoSurface, QAbstractVideoBuffer)
-    HAVE_MULTIMEDIA = True
-except Exception:
-    HAVE_MULTIMEDIA = False
+# Multimedia is deliberately lazy. A Maya UI can review silent media and
+# stills without loading the audio/video framework at tool startup.
+_MEDIA_NAMES = ('QMediaPlayer', 'QAudioOutput', 'QMediaContent', 'QVideoSink',
+                'QVideoFrame', 'QAbstractVideoSurface', 'QAbstractVideoBuffer')
+_media_api = None
+
+
+def multimedia():
+    global _media_api
+    if _media_api is None:
+        from importlib import import_module
+        try:
+            module = import_module(BINDING + '.QtMultimedia')
+        except Exception:
+            module = None
+        api = {name: getattr(module, name, None) for name in _MEDIA_NAMES}
+        api['HAVE_MULTIMEDIA'] = api['QMediaPlayer'] is not None
+        _media_api = api
+    return _media_api
+
+
+def __getattr__(name):
+    # Preserve the existing qtcompat imports for support tools and extensions.
+    if name == 'HAVE_MULTIMEDIA' or name in _MEDIA_NAMES:
+        return multimedia()[name]
+    raise AttributeError(name)
 
 try:
     import maya.cmds as cmds

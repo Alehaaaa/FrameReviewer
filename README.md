@@ -832,6 +832,12 @@ export FRAMEREVIEWER_FFMPEG=/path/to/ffmpeg
 export FRAMEREVIEWER_FFPROBE=/path/to/ffprobe
 ```
 
+The Maya shelf command opens the viewer before loading optional integrations.
+Track loads OpenCV when selected; Flow, export, and the custom color picker
+initialize on first use. When a Maya scene has saved review media, the viewer
+paints first and resolves/probes the saved source in the background. Automatic
+restoration still does not add the source to Open Recent.
+
 Playback caches decoded pictures, not the full timeline. Look-Ahead is the
 default. It keeps up to four seconds (96 frames maximum, with less retained
 when the RAM budget requires it), with roughly one quarter behind the
