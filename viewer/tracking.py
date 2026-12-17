@@ -101,8 +101,67 @@ def _fit_motion(previous_points, next_points, mode):
     return matrix, inliers
 
 
+def _validate_artist_points(points, mode, width=None, height=None):
+    """Minimum well-conditioned point layout for the exact selected model."""
+    samples = np.asarray(points, dtype=np.float32)
+    if samples.shape != (mode, 2) or not np.isfinite(samples).all():
+        raise ValueError('Place exactly {} tracking point(s).'.format(mode))
+    if (width is not None and height is not None and
+            (np.any(samples < 0) or np.any(samples[:, 0] >= width) or
+             np.any(samples[:, 1] >= height))):
+        raise ValueError('Keep all tracking points inside the image.')
+    for i, a in enumerate(samples):
+        for j in range(i + 1, mode):
+            b = samples[j]
+            leg = b - a
+            length = float(np.linalg.norm(leg))
+            if length < 6:
+                raise ValueError('Move the tracking points farther apart.')
+            for c in samples[j + 1:]:
+                side = c - a
+                twice_area = abs(float(leg[0] * side[1] - leg[1] * side[0]))
+                if twice_area < 2 * max(length, float(np.linalg.norm(side)),
+                                         float(np.linalg.norm(c - b))):
+                    raise ValueError('Place the tracking points away from a straight line.')
+    return samples
+
+
+def _fit_artist_motion(previous_points, next_points, mode):
+    """Use only the artist's measured correspondences. No substitute features."""
+    a = _validate_artist_points(previous_points, mode)
+    b = _validate_artist_points(next_points, mode)
+    matrix = np.eye(3, dtype=np.float64)
+    if mode == 1:
+        matrix[:2, 2] = b[0] - a[0]
+    elif mode == 2:
+        u, v = a[1] - a[0], b[1] - b[0]
+        denominator = float(np.dot(u, u))
+        real = float(np.dot(u, v)) / denominator
+        imag = float(u[0] * v[1] - u[1] * v[0]) / denominator
+        matrix[:2, :2] = ((real, -imag), (imag, real))
+        matrix[:2, 2] = b[0] - matrix[:2, :2] @ a[0]
+    elif mode == 3:
+        matrix[:2, :] = cv2.getAffineTransform(a, b)
+    else:
+        matrix = cv2.getPerspectiveTransform(a, b)
+    return matrix
+
+
+def _artist_motion_is_plausible(matrix, corners, width, height):
+    if not _plausible_motion(matrix, corners, width, height):
+        return False
+    denominator = corners @ matrix[2, :2] + matrix[2, 2]
+    if np.any(denominator * denominator[0] <= 0):
+        return False  # A perspective pole crosses the crop.
+    moved = _transformed_points(matrix, corners)
+    def signed_area(quad):
+        return np.dot(quad[:, 0], np.roll(quad[:, 1], -1)) - np.dot(
+            quad[:, 1], np.roll(quad[:, 0], -1))
+    return bool(signed_area(moved) * signed_area(corners) > 0)
+
+
 def _tracking_quality(index, source_frame, feature_count, tracked_count,
-                      inlier_count, fb_error, reprojection_error, status):
+                      inlier_count, fb_error, reprojection_error, status, expected_points=20):
     """JSON-safe observation; confidence is a quality heuristic, not probability."""
     lost = status.startswith('lost_')
     if status == 'reference':
@@ -110,7 +169,7 @@ def _tracking_quality(index, source_frame, feature_count, tracked_count,
     elif lost:
         confidence = 0.0
     else:
-        coverage = min(1.0, inlier_count / 20.0)
+        coverage = min(1.0, inlier_count / float(expected_points))
         ratio = inlier_count / float(max(1, feature_count))
         accuracy = 1.0 / (1.0 + fb_error / 1.75 +
                           reprojection_error / 2.25)
@@ -186,7 +245,7 @@ class TrackingJob(QtCore.QThread):
     def __init__(self, ffmpeg, path, seq_files, fps, start, end, crop,
                  flip_h, flip_v, parent=None, mode=1, frame_size=None,
                  frame_numbers=None, existing_source_frames=None,
-                 reference=None):
+                 reference=None, manual_points=None):
         QtCore.QThread.__init__(self, parent)
         self.ffmpeg = ffmpeg
         self.path = path
@@ -229,6 +288,8 @@ class TrackingJob(QtCore.QThread):
         self._proc = None
         self.quality_by_frame = {}
         self.feature_points_by_frame = {}
+        self.manual_points = (tuple(tuple(p) for p in manual_points)
+                              if manual_points is not None else None)
         if self.mode not in (1, 2, 3, 4):
             raise ValueError('Unsupported tracking mode')
 
@@ -261,6 +322,9 @@ class TrackingJob(QtCore.QThread):
         if self.end_frame - self.start_frame >= 2400:
             raise ValueError('Tracking is capped at 2,400 frames per job to '
                              'bound CPU/decoder work; choose a shorter range.')
+        if self.manual_points is not None and HAVE_CV2:
+            width, height = self.frame_size or (None, None)
+            _validate_artist_points(self.manual_points, self.mode, width, height)
         if self.seq_files:
             for index in range(self.start_frame, self.end_frame + 1):
                 self._sequence_frame_path(index)
@@ -426,21 +490,35 @@ class TrackingJob(QtCore.QThread):
                     flip = -1 if self.flip_h and self.flip_v else (1 if self.flip_h else 0)
                     gray = cv2.flip(gray, flip)
                 height, width = gray.shape[:2]
+                if previous is None and self.manual_points is not None:
+                    points = _validate_artist_points(
+                        self.manual_points, self.mode, width, height).reshape(-1, 1, 2)
                 feature_count = 0 if points is None else len(points)
                 tracked_count = inlier_count = 0
                 fb_error = reprojection_error = None
                 status_name = 'reference' if previous is None else 'lost_no_features'
                 if previous is not None and feature_count:
-                    advanced, status, _ = cv2.calcOpticalFlowPyrLK(
-                        previous, gray, points, None, winSize=(31, 31), maxLevel=4,
-                        criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, .01))
+                    artist = self.manual_points is not None
+                    criteria = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 30, .01)
+                    advanced, status, error = cv2.calcOpticalFlowPyrLK(
+                        previous, gray, points, None, winSize=(31, 31),
+                        maxLevel=4, criteria=criteria)
                     if advanced is not None and status is not None:
-                        reverse, backward_status, _ = cv2.calcOpticalFlowPyrLK(
-                            gray, previous, advanced, None, winSize=(31, 31),
-                            maxLevel=4,
-                            criteria=(cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT,
-                                      30, .01))
+                        # The previous artist point is a known location, not
+                        # another blind search. Seed the reverse check there so
+                        # coarse pyramids cannot lock onto an unrelated corner.
+                        if artist:
+                            reverse, backward_status, _ = cv2.calcOpticalFlowPyrLK(
+                                gray, previous, advanced, points.copy(), winSize=(31, 31),
+                                maxLevel=1, criteria=criteria, flags=cv2.OPTFLOW_USE_INITIAL_FLOW)
+                        else:
+                            reverse, backward_status, _ = cv2.calcOpticalFlowPyrLK(
+                                gray, previous, advanced, None, winSize=(31, 31),
+                                maxLevel=4, criteria=criteria)
                         valid = status.reshape(-1).astype(bool)
+                        if artist and error is not None:
+                            photo = error.reshape(-1)
+                            valid &= np.isfinite(photo) & (photo < 42.0)
                         if reverse is not None and backward_status is not None:
                             valid &= backward_status.reshape(-1).astype(bool)
                             fb_distances = np.linalg.norm(
@@ -454,7 +532,17 @@ class TrackingJob(QtCore.QThread):
                         tracked_count = len(before)
                         if tracked_count:
                             fb_error = float(np.median(fb_distances[valid]))
-                        proposed, mask = _fit_motion(before, after, self.mode)
+                        if self.manual_points is not None:
+                            proposed = None
+                            if tracked_count == self.mode:
+                                try:
+                                    _validate_artist_points(after, self.mode, width, height)
+                                    proposed = _fit_artist_motion(before, after, self.mode)
+                                except (ValueError, cv2.error):
+                                    pass
+                            mask = np.full(tracked_count, proposed is not None, dtype=bool)
+                        else:
+                            proposed, mask = _fit_motion(before, after, self.mode)
                         inlier_count = int(np.count_nonzero(mask))
                         last_quad = _transformed_points(cumulative, base)
                         if proposed is not None and inlier_count:
@@ -463,8 +551,9 @@ class TrackingJob(QtCore.QThread):
                                 predicted - after[mask], axis=1)))
                         adequate = (proposed is not None and
                                     inlier_count / float(max(1, tracked_count)) >= .35)
-                        plausible = (adequate and _plausible_motion(
-                            proposed, last_quad, width, height))
+                        motion_check = (_artist_motion_is_plausible if self.manual_points is not None
+                                        else _plausible_motion)
+                        plausible = adequate and motion_check(proposed, last_quad, width, height)
                         if plausible:
                             cumulative = np.dot(proposed, cumulative)
                             status_name = 'tracked'
@@ -494,9 +583,10 @@ class TrackingJob(QtCore.QThread):
                 quality[index] = _tracking_quality(
                     index, self.source_frame_for_index(index), feature_count,
                     tracked_count, inlier_count, fb_error, reprojection_error,
-                    status_name)
+                    status_name, expected_points=(self.mode if self.manual_points is not None else 20))
                 detected_count = 0
-                if points is None or len(points) < 30 or index % 14 == 0:
+                if (self.manual_points is None and
+                        (points is None or len(points) < 30 or index % 14 == 0)):
                     fresh = self._features(
                         gray, _transformed_points(cumulative, feature_base), points)
                     if fresh is not None:

@@ -838,6 +838,15 @@ initialize on first use. When a Maya scene has saved review media, the viewer
 paints first and resolves/probes the saved source in the background. Automatic
 restoration still does not add the source to Open Recent.
 
+In **Track**, select **1 Point (Position)**, **2 Points (Rotation / Scale)**,
+**3 Points (Affine)** or **4 Points (Perspective)**. With **Place tracking
+points** enabled, drag the numbered handles onto distinct, high-contrast
+details, draw the crop you want driven by them, then choose **Track Forward**.
+Move points apart and keep three or four points out of a line. If any chosen
+point is lost, the track holds rather than secretly choosing a new one.
+**Reset Points** redistributes them within the crop. Turn off **Place tracking
+points** to use the automatic feature tracker or its reference patch instead.
+
 **Track → Show Tracking Points** overlays the latest run’s actual optical-flow
 inliers. Green means a measured match, amber means a reference seed. Lost and
 manually corrected frames show no feature dots. The points are display-only;
