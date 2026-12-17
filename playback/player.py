@@ -14,7 +14,7 @@ import time
 from ..core.qtcompat import (QtCore, QtGui, Signal, HAVE_MULTIMEDIA,
                              QMediaPlayer, QMediaContent, QAudioOutput)
 from ..core import utils
-from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES
+from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES, CACHE_OFF
 
 REALTIME = 'realtime'
 PLAY_ALL = 'play_all'
@@ -68,8 +68,11 @@ class Player(QtCore.QObject):
         self.volume = 1.0
         self.muted = False
         self._presented = None
+        self._opened_at = None
+        self.first_picture_ms = None
         self._anchor_frame = 0
         self._anchor_time = 0.0
+        self._preroll = None
         self._audio = None
         self._audio_output = None
         self._timer = QtCore.QTimer(self)
@@ -85,6 +88,8 @@ class Player(QtCore.QObject):
     # -- loading ---------------------------------------------------------
     def load(self, info, audio_route=None):
         self.stop_all()
+        self._opened_at = time.perf_counter()
+        self.first_picture_ms = None
         self.info = info
         self.fps = max(0.001, float(info.fps))
         self.frame_count = max(1, int(info.frame_count))
@@ -101,14 +106,17 @@ class Player(QtCore.QObject):
             mode=self.cache_policy.cache_mode,
             missing_policy=getattr(info, 'missing_policy', 'black'), parent=self)
         self._attach_cache()
+        self.seek(0)
+        # Start the picture decoder before opening the optional audio stream.
         if movie and info.has_audio and HAVE_MULTIMEDIA:
             self._build_audio(info.path)
-        self.seek(0)
         self.loaded.emit()
 
     def load_frames_source(self, source, fps, frame_count, width, height, info=None):
         """Play a prebuilt frame source (e.g. a playlist CompositeCache)."""
         self.stop_all()
+        self._opened_at = time.perf_counter()
+        self.first_picture_ms = None
         self.info = info
         self.fps = max(0.001, float(fps))
         self.frame_count = max(1, int(frame_count))
@@ -126,8 +134,12 @@ class Player(QtCore.QObject):
     def _attach_cache(self):
         self.cache.frameReady.connect(self._on_frame_ready)
         self.cache.changed.connect(self.cacheChanged)
-        self.cache.failed.connect(self.errorText)
+        self.cache.failed.connect(self._on_cache_failed)
         self.cache.set_range(self.in_frame, self.out_frame, self.loop)
+
+    def _on_cache_failed(self, message):
+        self.pause()
+        self.errorText.emit(message)
 
     def _build_audio(self, path):
         try:
@@ -152,13 +164,15 @@ class Player(QtCore.QObject):
             self.seek(self.in_frame)
         elif self.direction < 0 and self.current_frame <= self.in_frame:
             self.seek(self.out_frame)
-        self._restart_clock(self.current_frame)
+        self.cache.focus(self.current_frame, self.direction)
+        self._preroll = time.perf_counter()
         self._set_playing(True)
         self._timer.start()
-        self._sync_audio(force=True)
+        self._tick()
 
     def pause(self):
         self._timer.stop()
+        self._preroll = None
         self._set_playing(False)
         self._sync_audio(force=True)
         if self.cache is not None:
@@ -173,11 +187,14 @@ class Player(QtCore.QObject):
         frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
         self.current_frame = frame
         if self.playing:
-            self._restart_clock(frame)
-            self._sync_audio(force=True)
-        self.cache.focus(frame, self.direction)
-        self._present(frame)
-        self.frameChanged.emit(frame)
+            self._preroll = time.perf_counter()
+            self._mute_while_buffering(True)
+        cache = self.cache
+        cache.focus(frame, self.direction)
+        if self.cache is cache and self.current_frame == frame:
+            self._present(frame)
+        if self.cache is cache and self.current_frame == frame:
+            self.frameChanged.emit(frame)
 
     def set_range(self, in_frame, out_frame):
         self.in_frame = int(utils.clamp(int(in_frame), 0, self.frame_count - 1))
@@ -199,6 +216,8 @@ class Player(QtCore.QObject):
         self.speed = float(speed) or 1.0
         if self.playing:
             self.direction = -1 if self.speed < 0 else 1
+            if self.cache is not None:
+                self.cache.focus(self.current_frame, self.direction)
             self._restart_clock(self.current_frame)
             self._sync_audio(force=True)
 
@@ -232,6 +251,21 @@ class Player(QtCore.QObject):
         if not self.playing or self.cache is None:
             return
         step = self.direction
+        if self._preroll is not None:
+            # Hold image/audio at the requested frame until picture exists.
+            # Give look-ahead a brief head start, but do not stall for a full cache.
+            if not self.cache.has(self.current_frame):
+                return
+            target = self.current_frame + step
+            ahead = (self.cache.mode == CACHE_OFF or
+                     not self.in_frame <= target <= self.out_frame or
+                     self.cache.has(target))
+            if not ahead and time.perf_counter() - self._preroll < .15:
+                return
+            self._preroll = None
+            self._restart_clock(self.current_frame)
+            self._sync_audio(force=True)
+            return
         if self.playback_policy == PLAY_ALL:
             elapsed = time.perf_counter() - self._anchor_time
             if elapsed < 1.0 / (self.fps * abs(self.speed)):
@@ -241,7 +275,8 @@ class Player(QtCore.QObject):
                 return
             target = self._wrapped(target)
             if not self.cache.has(target):
-                self.bufferProgressChanged.emit(0)
+                # Off mode intentionally never prefetches the next frame.
+                self.cache.focus(target, self.direction)
                 self._mute_while_buffering(True)
                 return
             self._mute_while_buffering(False)
@@ -284,19 +319,27 @@ class Player(QtCore.QObject):
 
     def _advance(self, frame):
         self.current_frame = frame
-        self.cache.focus(frame, self.direction)
-        self._present(frame)
-        self.frameChanged.emit(frame)
+        cache = self.cache
+        cache.focus(frame, self.direction)
+        if self.cache is cache and self.current_frame == frame:
+            self._present(frame)
+        if self.cache is cache and self.current_frame == frame:
+            self.frameChanged.emit(frame)
         self._sync_audio()
 
     # -- presentation ----------------------------------------------------
     def _present(self, frame):
-        image = self.cache.get(frame)
+        cache = self.cache
+        image = None if cache is None else cache.get(frame)
         if image is None:
             return False
         if self._presented != frame:
             self.surface.set_display(QtGui.QPixmap.fromImage(image))
+            if self.cache is not cache or self.current_frame != frame:
+                return False
             self._presented = frame
+            if self.first_picture_ms is None and self._opened_at is not None:
+                self.first_picture_ms = round((time.perf_counter() - self._opened_at) * 1000)
             self.framePresented.emit(frame)
         return True
 
@@ -331,7 +374,8 @@ class Player(QtCore.QObject):
         audio = self._audio
         if audio is None:
             return
-        wants = self.playing and self.direction > 0 and abs(self.speed) <= 4
+        wants = (self.playing and self._preroll is None and
+                 self.direction > 0 and abs(self.speed) <= 4)
         if not wants:
             if self._audio_playing():
                 audio.pause()
@@ -352,6 +396,7 @@ class Player(QtCore.QObject):
 
     def stop_all(self, wait=True):
         self._timer.stop()
+        self._preroll = None
         self._set_playing(False)
         if self._audio is not None:
             self._audio.stop()

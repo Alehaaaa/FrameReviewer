@@ -26,6 +26,7 @@ from .. import style
 from ..core import utils
 from ..core.support_report import report_json
 from ..media import ffmpeg as ffmpegtools
+from ..media.background import LatestMediaWork
 from ..viewer import tracking
 from ..viewer.surface import PlaybackSurface
 from ..viewer.timeline import MarkedTimelineSlider
@@ -85,6 +86,19 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._scene_restore_generation = 0
         self._scene_restore_loading = False
         self._navigation_generation = 0
+        self._media_open_generation = 0
+        probe_binary = self.ffprobe
+        self._open_probe = LatestMediaWork(
+            lambda path, pattern: ffmpegtools.probe(probe_binary, QtGui.QImageReader,
+                                                     path, sequence_pattern=pattern))
+        self._open_probe_timer = QtCore.QTimer(self)
+        self._open_probe_timer.setInterval(12)
+        self._open_probe_timer.timeout.connect(self._finish_media_probe)
+        self._lane_timer = QtCore.QTimer(self)
+        self._lane_timer.setSingleShot(True)
+        self._lane_timer.setInterval(120)
+        self._lane_timer.timeout.connect(self._start_open_lanes)
+        self._needs_open_lanes = False
         self._crop_edit_generation = 0
         self._closed = False
         self._shutting_down = False
@@ -1501,6 +1515,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     # -------------------------------------------------------------- wiring
     def _connect(self):
         self.player.frameChanged.connect(self._on_frame_changed)
+        self.player.framePresented.connect(self._on_picture_for_lanes)
         self.player.cacheChanged.connect(self.timeline.set_cache_ranges)
         self.player.bufferProgressChanged.connect(self.timeline.set_buffer_progress)
         self.player.playingChanged.connect(self._on_playing_changed)
@@ -1986,6 +2001,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """
         if self._closed or (self._export_job is not None and self._export_job.isRunning()):
             return
+        self._media_open_generation += 1
         try:
             resolved = self.source_resolver.resolve(path)
             if resolved.kind == 'session':
@@ -2006,6 +2022,12 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 raise ValueError('Open this asset from its audio or color controls.')
             if not resolved.exists:
                 raise IOError('Missing media: ' + resolved.authored_path)
+            if remember_recent:
+                self.status_lbl.setText('Opening media…')
+                self._open_probe.submit(self._media_open_generation,
+                                        resolved.local_path, resolved.sequence_pattern)
+                self._open_probe_timer.start()
+                return
             info = self._probe_source_media(
                 resolved.local_path, sequence_pattern=resolved.sequence_pattern,
                 ask_exr_selection=True)
@@ -2013,9 +2035,24 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             QtWidgets.QMessageBox.critical(self, 'Import failed', str(exc))
             return
         self._load(info)
-        if (remember_recent and self.info is not None and
-                os.path.realpath(os.path.abspath(self.info.path)) ==
-                os.path.realpath(os.path.abspath(info.path))):
+
+    def _finish_media_probe(self):
+        result, running = self._open_probe.poll()
+        if not running:
+            self._open_probe_timer.stop()
+        if result is None:
+            return
+        token, info, error = result
+        if self._closed or token != self._media_open_generation:
+            return
+        if self._export_job is not None and self._export_job.isRunning():
+            return
+        if error is not None:
+            self.status_lbl.setText('Could not open media.')
+            QtWidgets.QMessageBox.critical(self, 'Import failed', error)
+            return
+        self._load(info)
+        if self.info is not None and self.info.path == info.path:
             self._remember_recent(info.path)
 
     # -- drag and drop -------------------------------------------------
@@ -2423,6 +2460,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._schedule_scene_state_save()
 
     def _load(self, info):
+        self._media_open_generation += 1
         self._navigation_generation += 1
         if not self._scene_restore_loading:
             scene_state.invalidate_pending_restore(self)
@@ -2477,6 +2515,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.stabilize_view_cb.blockSignals(True)
         self.stabilize_view_cb.setChecked(False)
         self.stabilize_view_cb.blockSignals(False)
+        self._lane_timer.stop()
+        self._needs_open_lanes = True
         self.waveform_job.cancel()
         self.thumb_job.cancel()
         self._task_end('thumbs')
@@ -2546,10 +2586,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.status_lbl.setText('QtMultimedia unavailable. Using stable frame stepping.')
         else:
             self.status_lbl.setText('Ready. Choose a workflow from the left toolbar.')
-        if self.act_thumbs.isChecked():
-            self._request_thumbnails()
-        if self.act_wave.isChecked():
-            self._request_waveform()
+        # Thumbnails and waveform use separate decoders; let the first
+        # picture reach the viewer before starting those optional jobs.
 
         # Start each clip with a clean history reflecting its loaded state.
         self._suspend_undo = False
@@ -2852,6 +2890,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'current_frame': player.current_frame, 'playing': player.playing,
             'speed': player.speed, 'loop_mode': player.loop_mode,
             'timing': player.playback_policy,
+            'load_to_first_picture_ms': player.first_picture_ms,
             'cache': None if cache is None else {
                 'mode': cache.mode,
                 'frames': sum(b - a + 1 for a, b in cache.cached_ranges()),
@@ -3774,6 +3813,19 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                       else comp.prev_clip_range(frame))
         self._set_marked_range(start, end)
         self._scrub(start)
+
+    def _on_picture_for_lanes(self, _frame):
+        if self._needs_open_lanes and not self._lane_timer.isActive():
+            self._lane_timer.start()
+
+    def _start_open_lanes(self):
+        if self._closed or self.info is None or not self._needs_open_lanes:
+            return
+        self._needs_open_lanes = False
+        if self.act_thumbs.isChecked() and not self._thumbs_ready:
+            self._request_thumbnails()
+        if self.act_wave.isChecked() and not self._waveform_ready:
+            self._request_waveform()
 
     def _toggle_thumbnails(self, visible):
         self.timeline.set_thumbnails_visible(visible)
@@ -4721,6 +4773,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                     pass
             scene_state.save_to_scene(self)
             self._closed = True
+            self._open_probe.close()
+            self._open_probe_timer.stop()
+            self._lane_timer.stop()
             self._scene_persistence.remove()
             self._scene_state_timer.stop()
             self._maya_sync_timer.stop()

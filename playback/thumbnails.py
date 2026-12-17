@@ -21,9 +21,12 @@ from __future__ import absolute_import
 
 import collections
 import os
+import threading
 
 from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import configure_process
+from ..media.background import LatestMediaWork
+from .cache import read_image
 
 
 def _default_concurrency():
@@ -32,6 +35,37 @@ def _default_concurrency():
     except Exception:
         cpus = 2
     return max(1, min(4, cpus))
+
+
+def _stamp(path):
+    try:
+        st = os.stat(path)
+        return (path, st.st_size, getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
+    except OSError:
+        return (path, None, None)
+
+
+def _sequence_strip(request, cancelled):
+    info, count, height, ffmpeg, known_keys = request
+    files = info.sequence_files
+    stamps = []
+    for path in files:
+        if cancelled.is_set():
+            return None
+        stamps.append(_stamp(path))
+    key = (tuple(stamps), count, height)
+    if key in known_keys:
+        return key, []
+    width = max(2, min(256, int(round(info.width * height / max(1, info.height)))))
+    images = []
+    for ordinal in range(count):
+        if cancelled.is_set():
+            return None
+        index = min(len(files) - 1, int((ordinal + .5) * len(files) / count))
+        image = read_image(files[index], (width, height), ffmpeg)
+        if not image.isNull():
+            images.append((ordinal, image))
+    return key, images
 
 
 class ThumbnailStripJob(QtCore.QObject):
@@ -45,13 +79,14 @@ class ThumbnailStripJob(QtCore.QObject):
         self._concurrency = concurrency or _default_concurrency()
         self._generation = 0
         self._seq_timer = QtCore.QTimer(self)
-        self._seq_timer.setSingleShot(True)
-        self._seq_timer.timeout.connect(self._sequence_step)
+        self._seq_timer.setInterval(30)
+        self._seq_timer.timeout.connect(self._sequence_finished)
+        self._seq_worker = LatestMediaWork(_sequence_strip)
+        self._seq_cancel = None
         self._entries = []
         self._cache = collections.OrderedDict()
         self._info = None
         self._count = 0
-        self._ordinal = 0          # next sequence sample to decode
         self._next_ordinal = 0     # next movie sample to launch
         self._active = {}          # QProcess -> ordinal, movies in flight
         self._height = 36
@@ -62,83 +97,50 @@ class ThumbnailStripJob(QtCore.QObject):
         self._info = info
         self._count = max(2, int(count))
         self._height = max(24, int(thumb_h))
-        self._ordinal = 0
         self._next_ordinal = 0
         self._entries = []
-        self._key = (self._fingerprint(info), self._count, self._height)
+        if info.is_sequence:
+            self._key = None
+            self.started.emit(self._count)
+            self._seq_cancel = threading.Event()
+            self._seq_worker.submit(
+                self._generation,
+                (info, self._count, self._height, self._ffmpeg, frozenset(self._cache)),
+                self._seq_cancel)
+            self._seq_timer.start()
+        else:
+            self._key = ((_stamp(os.path.realpath(info.path)),), self._count, self._height)
+            self.started.emit(self._count)
+            if not self._use_cached_strip():
+                self._launch_movie_batch()
+
+    def _use_cached_strip(self):
         cached = self._cache.get(self._key)
-        self.started.emit(self._count)
-        if cached is not None:
-            self._cache.move_to_end(self._key)
-            for ordinal, pixmap in cached:
-                self.produced.emit(ordinal, pixmap)
+        if cached is None:
+            return False
+        self._cache.move_to_end(self._key)
+        for ordinal, pixmap in cached:
+            self.produced.emit(ordinal, pixmap)
+        self.finished.emit()
+        return True
+
+    def _sequence_finished(self):
+        result, running = self._seq_worker.poll()
+        if not running:
+            self._seq_timer.stop()
+        if result is None:
+            return
+        generation, decoded, error = result
+        if generation != self._generation:
+            return
+        if error is not None or decoded is None:
             self.finished.emit()
             return
-        if info.is_sequence:
-            self._seq_timer.start(0)
-        else:
-            self._launch_movie_batch()
-
-    def _fingerprint(self, info):
-        """Identity that invalidates the cached strip when any source changes.
-
-        Every sequence member contributes, not only the sampled frames, so an
-        edit to an unsampled frame still refreshes the strip. Image contents are
-        never opened here; only cheap ``stat`` metadata is used.
-        """
-        def stamp(path):
-            try:
-                st = os.stat(path)
-                return (path, st.st_size,
-                        getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
-            except OSError:
-                return (path, None, None)
-
-        if info.is_sequence:
-            return tuple(stamp(member) for member in info.sequence_files)
-        return (stamp(os.path.realpath(info.path)),)
-
-    # -- image sequences ---------------------------------------------------
-    def _sequence_step(self):
-        if self._info is None:
-            return
-        if self._ordinal >= self._count:
+        self._key, images = decoded
+        if not self._use_cached_strip():
+            for ordinal, image in images:
+                self._publish(ordinal, QtGui.QPixmap.fromImage(image))
             self._finish()
-            return
-        files = self._info.sequence_files
-        index = min(len(files) - 1,
-                    int((self._ordinal + .5) * len(files) / self._count))
-        pixmap = self._decode_scaled(files[index], self._height)
-        if pixmap is not None and not pixmap.isNull():
-            self._publish(self._ordinal, pixmap)
-        self._ordinal += 1
-        self._seq_timer.start(0)
-
-    def _decode_scaled(self, path, height):
-        """Decode one still at (approximately) ``height`` px, cheaply.
-
-        A scaled ``QImageReader`` decode keeps large plates from being fully
-        materialized; formats Qt cannot read (EXR, DPX) go through FFmpeg.
-        """
-        if not QtGui.QImageReader(path).canRead():
-            from .cache import ffmpeg_still
-            image = ffmpeg_still(self._ffmpeg, path)
-            if image is None or image.isNull():
-                return None
-            return QtGui.QPixmap.fromImage(image).scaledToHeight(
-                height, QtCore.Qt.SmoothTransformation)
-        reader = QtGui.QImageReader(path)
-        size = reader.size()
-        if size.isValid() and size.height() > height:
-            width = max(1, int(size.width() * height / size.height()))
-            reader.setScaledSize(QtCore.QSize(width, height))
-        image = reader.read()
-        if image.isNull():
-            return None
-        pixmap = QtGui.QPixmap.fromImage(image)
-        if not pixmap.isNull() and pixmap.height() != height:
-            pixmap = pixmap.scaledToHeight(height, QtCore.Qt.SmoothTransformation)
-        return pixmap
 
     # -- movies ------------------------------------------------------------
     def _launch_movie_batch(self):
@@ -211,6 +213,11 @@ class ThumbnailStripJob(QtCore.QObject):
     def cancel(self, wait=False):
         self._generation += 1
         self._seq_timer.stop()
+        if self._seq_cancel is not None:
+            self._seq_cancel.set()
+            self._seq_cancel = None
+        if wait:
+            self._seq_worker.close()
         procs = list(self._active)
         self._active = {}
         self._info = None

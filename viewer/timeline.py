@@ -532,8 +532,10 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         for first, last in self._cache_ranges:
             first = max(0, min(total - 1, int(first)))
             last = max(first, min(total - 1, int(last)))
-            x1 = self._x_for(first)
-            x2 = self._x_for(last + 1)
+            if last < self._view_start or first > self._view_end:
+                continue
+            x1 = min(start_x + width - 1, self._x_for(first))
+            x2 = min(start_x + width, self._x_for(last + 1))
             painter.fillRect(QtCore.QRectF(x1, y, max(1., x2 - x1), height), color)
         painter.restore()
 

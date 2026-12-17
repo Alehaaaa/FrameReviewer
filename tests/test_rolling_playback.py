@@ -1,0 +1,248 @@
+"""Moving-window policy plus optional real Qt/FFmpeg playback regressions."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+
+# Install the framereviewer package alias even if the checkout is named
+# FrameReviewer (or these tests are run directly).
+from test_media_environment import ROOT  # noqa: F401
+from framereviewer.media.ffmpeg import media_environment, probe
+from framereviewer.media.background import LatestMediaWork
+from framereviewer.playback.cache_window import planned_frames
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+try:
+    from framereviewer.core.qtcompat import QtGui, QtWidgets
+except ImportError:
+    QtGui = QtWidgets = None
+
+FFMPEG, FFPROBE = shutil.which('ffmpeg'), shutil.which('ffprobe')
+
+
+class WindowPolicyTests(unittest.TestCase):
+    def test_ahead_first_small_trail_and_memory_limit(self):
+        args = (200, 1, 0, 999, 1000, 24, 48, 'lookahead', True)
+        resident = planned_frames(*args)
+        prefetch = planned_frames(*args, prefetch_only=True)
+        self.assertEqual(prefetch, list(range(200, 236)))
+        self.assertEqual(set(resident), set(range(188, 236)))
+        self.assertEqual(planned_frames(200, 1, 0, 999, 1000, 24, 1,
+                                        'lookahead', True), [200])
+
+    def test_reverse_wrap_and_seek_beyond_marks(self):
+        window = planned_frames(101, -1, 100, 200, 1000, 24, 12,
+                                'lookahead', True, prefetch_only=True)
+        self.assertEqual(window[:4], [101, 100, 200, 199])
+        window = planned_frames(400, 1, 100, 200, 1000, 24, 12,
+                                'lookahead', True)
+        self.assertEqual(window[0], 400)
+        self.assertTrue(all(390 < frame < 415 for frame in window))
+
+    def test_explicit_region_and_off(self):
+        args = (103, 1, 100, 109, 1000, 24, 30)
+        self.assertEqual(set(planned_frames(*args, 'region', True)),
+                         set(range(100, 110)))
+        self.assertEqual(planned_frames(*args, 'off', True), [103])
+
+    def test_latest_probe_replaces_queued_open_and_disregards_stale_result(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = []
+
+        def fake(path, pattern):
+            calls.append(path)
+            if path == 'slow':
+                entered.set()
+                release.wait(3)
+            return path
+
+        worker = LatestMediaWork(fake)
+        self.addCleanup(worker.close)
+        self.addCleanup(release.set)
+        worker.submit(1, 'slow', None)
+        self.assertTrue(entered.wait(1))
+        worker.submit(2, 'skipped', None)
+        worker.submit(3, 'latest', None)
+        release.set()
+        deadline = time.monotonic() + 3
+        result = None
+        while result is None and time.monotonic() < deadline:
+            result, _ = worker.poll()
+            time.sleep(.002)
+        self.assertEqual(result, (3, 'latest', None))
+        self.assertEqual(calls, ['slow', 'latest'])
+
+
+@unittest.skipUnless(QtWidgets and FFMPEG and FFPROBE,
+                     'PySide and FFmpeg/ffprobe are required')
+class RealPlaybackTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        folder = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(folder.cleanup)
+        cls.path = str(Path(folder.name) / 'numbered.mkv')
+        # Lossless fixture: each of the 480 frames has its index in red/green.
+        frames = b''.join(bytes((i % 256, i // 256, 40)) * (96 * 54)
+                          for i in range(480))
+        subprocess.run([FFMPEG, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+                        '-s', '96x54', '-r', '24', '-i', 'pipe:0', '-f', 'lavfi',
+                        '-i', 'sine=sample_rate=48000:duration=20.3', '-c:v', 'ffv1',
+                        '-pix_fmt', 'bgr0', '-c:a', 'pcm_s16le', cls.path],
+                       env=media_environment(), input=frames, check=True, timeout=30)
+        cls.info = probe(FFPROBE, QtGui.QImageReader, cls.path)
+
+    def until(self, condition, timeout=4):
+        deadline = time.monotonic() + timeout
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(.002)
+        self.assertTrue(condition())
+
+    def new_cache(self):
+        from framereviewer.playback.cache import FrameCache
+        cache = FrameCache(FFMPEG, self.info.frame_count, 24, 96, 54, movie=self.path)
+        self.addCleanup(cache.shutdown)
+        return cache
+
+    def assert_picture(self, cache, frame):
+        self.until(lambda: cache.has(frame))
+        color = cache.get(frame).pixelColor(0, 0)
+        self.assertEqual((color.red(), color.green()), (frame % 256, frame // 256))
+
+    def test_movie_probe_preserves_audio_and_video_metadata(self):
+        self.assertEqual((self.info.width, self.info.height), (96, 54))
+        self.assertEqual(self.info.frame_count, 480)
+        self.assertEqual(self.info.audio['channels'], 1)
+        self.assertEqual(int(self.info.audio['sample_rate']), 48000)
+        self.assertIs(self.info.frame_mapping(), self.info.frame_mapping())
+
+    def test_forward_reuses_decoder_and_drops_stale_frames(self):
+        from framereviewer.playback.cache import PENDING_FRAMES
+        cache = self.new_cache()
+        cache.focus(0)
+        # Keep GUI from draining briefly: decoder output is bounded too.
+        time.sleep(.25)
+        self.assertLessEqual(len(cache._pending), PENDING_FRAMES)
+        self.assert_picture(cache, 0)
+        initial_decoder = cache._decoder
+        for i in range(1, 125):
+            cache.focus(i)
+            self.assert_picture(cache, i)
+        self.assertIs(cache._decoder, initial_decoder)
+        self.assertFalse(cache.has(0))
+        self.assertLessEqual(len(cache._frames), 96)
+        self.assertEqual(set(cache._frames) - set(cache.wanted()), set())
+
+    def test_rapid_seek_reverse_and_marked_wrap_are_frame_accurate(self):
+        cache = self.new_cache()
+        cache.focus(10)
+        cache.focus(190)
+        cache.focus(360, -1)
+        self.assert_picture(cache, 360)
+        self.assert_picture(cache, 359)
+        self.assertFalse(cache.has(10))
+        self.assertFalse(cache.has(190))
+        cache.set_range(270, 283, loop=True)
+        cache.focus(281)
+        self.assert_picture(cache, 281)
+        self.assert_picture(cache, 270)
+        self.assertFalse(cache.has(360))
+        self.assertTrue(all(270 <= a <= b <= 283 for a, b in cache.cached_ranges()))
+
+    def test_truncated_tail_does_not_respawn_forever(self):
+        cache = self.new_cache()
+        cache.frame_count = 500
+        errors = []
+        cache.failed.connect(errors.append)
+        cache.set_range(460, 499, loop=False)
+        cache.focus(479)
+        self.assert_picture(cache, 479)
+        self.until(lambda: bool(errors))
+        generation = cache._generation
+        for _ in range(20):
+            self.app.processEvents()
+            time.sleep(.005)
+        self.assertEqual(cache._generation, generation)
+        self.assertEqual(len(errors), 1)
+
+    def test_image_sequence_cache_and_thumbnail_worker_follow_source(self):
+        from framereviewer.playback.cache import FrameCache
+        from framereviewer.playback.thumbnails import ThumbnailStripJob
+
+        with tempfile.TemporaryDirectory() as folder:
+            paths = []
+            for i in range(28):
+                image = QtGui.QImage(96, 54, QtGui.QImage.Format_RGB32)
+                image.fill(QtGui.QColor(i, 10, 20))
+                path = str(Path(folder) / ('shot.%04d.png' % (1001 + i)))
+                self.assertTrue(image.save(path))
+                paths.append(path)
+            info = probe(FFPROBE, QtGui.QImageReader, paths[0])
+            self.assertEqual(info.frame_numbers, list(range(1001, 1029)))
+            cache = FrameCache(FFMPEG, len(paths), 24, 96, 54, files=paths)
+            thumb = ThumbnailStripJob(FFMPEG)
+            try:
+                cache.focus(1)
+                cache.focus(23, -1)
+                self.until(lambda: cache.has(23))
+                self.assertEqual(cache.get(23).pixelColor(0, 0).red(), 23)
+                finished, images = [], {}
+                thumb.produced.connect(lambda i, frame: images.update({i: frame}))
+                thumb.finished.connect(lambda: finished.append(True))
+                thumb.request(info, 7, 36)
+                self.until(lambda: bool(finished))
+                self.assertEqual(len(images), 7)
+                self.assertEqual(images[0].toImage().pixelColor(0, 0).red(), 2)
+                self.assertEqual(images[6].height(), 36)
+            finally:
+                cache.shutdown()
+                thumb.cancel(wait=True)
+
+    def test_playlist_cache_releases_inactive_cut_after_a_jump(self):
+        from framereviewer.playback.composite import CompositeCache
+        from framereviewer.playback.composition import Composition, CompositionMember
+        composition = Composition(members=[CompositionMember('a', 480),
+                                            CompositionMember('b', 480)])
+        cache = CompositeCache(FFMPEG, [self.info, self.info], composition, 24, 96, 54)
+        self.addCleanup(cache.shutdown)
+        cache.focus(40)
+        self.assert_picture(cache, 40)
+        self.assertFalse(cache.members[1]._active)
+        cache.focus(640)
+        self.until(lambda: cache.has(640))
+        self.assertEqual(cache.get(640).pixelColor(0, 0).red(), 160)
+        self.assertFalse(cache.members[0]._active)
+        self.assertEqual(cache.members[0].cached_ranges(), [])
+        self.assertFalse(cache.has(40))
+
+    def test_play_all_advances_with_cache_off(self):
+        from framereviewer.playback.player import CacheSettings, Player, PLAY_ALL
+        from framereviewer.playback import player as player_module
+        from unittest.mock import patch
+
+        class Surface:
+            def set_native_size(self, *_):
+                pass
+
+            def clear(self):
+                pass
+
+            def set_display(self, pixmap):
+                assert not pixmap.isNull()
+
+        player = Player(FFMPEG, Surface(), cache_policy=CacheSettings(cache_mode='off'))
+        self.addCleanup(player.shutdown)
+        shown = []
+        player.framePresented.connect(shown.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        player.set_playback_policy(PLAY_ALL)
+        player.play()
+        self.until(lambda: len(shown) >= 4)
+        self.assertEqual(shown[:4], [0, 1, 2, 3])
+        self.assertLessEqual(len(player.cache._frames), 1)

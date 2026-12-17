@@ -6,6 +6,7 @@ macOS, Linux and Windows. Nothing is bundled.
 """
 from __future__ import absolute_import
 
+import json
 import os
 import shutil
 import subprocess
@@ -94,12 +95,17 @@ def find_binary(name):
     raise RuntimeError('No working {} found. {}\n{}'.format(name, hint, '\n'.join(tried)))
 
 
-def run(args):
+def run(args, timeout=None):
     """Run to completion, returning decoded stdout; raise on failure."""
     kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=media_environment())
     kwargs.update(_no_window_kwargs())
     proc = subprocess.Popen(args, **kwargs)
-    out, err = proc.communicate()
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise RuntimeError('{} timed out while reading media.'.format(os.path.basename(args[0])))
     if proc.returncode:
         tail = err.decode('utf-8', 'replace')[-2000:]
         raise RuntimeError('{} failed ({}):\n{}\nCheck runtime libraries or configure FRAMEREVIEWER_FFMPEG / FRAMEREVIEWER_FFPROBE.'.format(os.path.basename(args[0]), proc.returncode, tail))
@@ -158,6 +164,7 @@ class MediaInfo(object):
             # from the preview file list (e.g. EDL test sources). Keep their
             # original mapping; only the opt-in gap policy requires 1:1 paths.
             self.sequence_source_frames = list(range(len(self.sequence_files)))
+        self._frame_mapping = None
         self.declared_frames = (list(declared_frames) if declared_frames is not None
                                 else None)
         if missing_policy != 'skip' and self.sequence_files:
@@ -259,9 +266,13 @@ class MediaInfo(object):
 
     def frame_mapping(self):
         """Display-index / source-frame / rational-FPS / timecode mapping."""
-        from .sequence import FrameMapping
-        return FrameMapping(self.frame_numbers or [0], fps=self.fps,
-                            fps_rational=self.fps_rational)
+        # MediaInfo is immutable. The timeline queries this on every frame;
+        # constructing and sorting the entire source map there causes stalls.
+        if self._frame_mapping is None:
+            from .sequence import FrameMapping
+            self._frame_mapping = FrameMapping(self.frame_numbers or [0], fps=self.fps,
+                                               fps_rational=self.fps_rational)
+        return self._frame_mapping
 
     @property
     def duration(self):
@@ -343,7 +354,7 @@ def probe(ffprobe, qimage_reader, path, sequence_pattern=None):
         try:
             dims = run([ffprobe, '-v', 'error', '-select_streams', 'v:0',
                         '-show_entries', 'stream=width,height',
-                        '-of', 'default=noprint_wrappers=1', path])
+                        '-of', 'default=noprint_wrappers=1', path], timeout=30)
             meta = dict(line.split('=', 1) for line in dims.splitlines()
                         if '=' in line)
             return MediaInfo(path, int(meta['width']), int(meta['height']),
@@ -355,19 +366,36 @@ def probe(ffprobe, qimage_reader, path, sequence_pattern=None):
         except (RuntimeError, KeyError, ValueError):
             pass
 
-    out = run([ffprobe, '-v', 'error', '-select_streams', 'v:0',
-               '-show_entries', ('stream=width,height,avg_frame_rate,nb_frames,'
-                                'duration,codec_name,pix_fmt,sample_aspect_ratio,'
-                                'display_aspect_ratio,bits_per_raw_sample,'
-                                'bits_per_sample,color_space,color_range,color_primaries,'
-                                'color_transfer,field_order:stream_tags=timecode'),
-               '-show_entries', 'format=duration,size,format_name',
-               '-of', 'default=noprint_wrappers=1', path])
-    meta = {}
-    for line in out.splitlines():
-        if '=' in line:
-            key, value = line.split('=', 1)
-            meta[key] = value
+    # Read both stream headers in one process/open. JSON keeps container
+    # duration and per-stream duration separate even with many audio tracks.
+    out = run([ffprobe, '-v', 'error', '-show_entries',
+               ('stream=codec_type,width,height,avg_frame_rate,nb_frames,'
+                'duration,codec_name,pix_fmt,sample_aspect_ratio,'
+                'display_aspect_ratio,bits_per_raw_sample,bits_per_sample,'
+                'color_space,color_range,color_primaries,color_transfer,'
+                'field_order,channels,channel_layout,sample_rate,bit_rate'
+                ':stream_tags=timecode,DURATION:format=duration,size,format_name'),
+               '-of', 'json', path], timeout=30)
+    probe_data = json.loads(out)
+    streams = probe_data.get('streams', [])
+    video = next((stream for stream in streams if stream.get('codec_type') == 'video'), None)
+    if video is None:
+        raise RuntimeError('No video stream: {}'.format(path))
+    audio = next((stream for stream in streams if stream.get('codec_type') == 'audio'), {})
+    audio = {key: audio[key] for key in
+             ('codec_name', 'channels', 'channel_layout', 'sample_rate', 'bit_rate')
+             if key in audio and audio[key] != 'N/A'}
+    meta = dict(probe_data.get('format', {}))
+    meta.update(video)
+    if video.get('duration') in (None, '', 'N/A'):
+        # Matroska often exposes only a video DURATION tag. Container
+        # duration may include a longer audio tail: do not invent frames.
+        tags = {key.casefold(): value for key, value in (video.get('tags') or {}).items()}
+        try:
+            hours, minutes, seconds = map(float, tags['duration'].split(':'))
+            meta['duration'] = hours * 3600 + minutes * 60 + seconds
+        except (KeyError, ValueError, AttributeError):
+            meta['duration'] = probe_data.get('format', {}).get('duration', 0)
     par = 1.0
     par_text = meta.get('sample_aspect_ratio', '1:1')
     if ':' in par_text:
@@ -405,7 +433,7 @@ def probe(ffprobe, qimage_reader, path, sequence_pattern=None):
         'alpha_mode': ('unknown' if not pixel_format else 'straight'
                        if any(part in pixel_format for part in ('rgba', 'argb', 'bgra', 'yuva'))
                        else 'opaque'),
-        'timecode': meta.get('TAG:timecode'),
+        'timecode': (video.get('tags') or {}).get('timecode'),
         'color_tags': tags,
     }
     fps = utils.fps_from_text(meta.get('avg_frame_rate'))
@@ -415,19 +443,7 @@ def probe(ffprobe, qimage_reader, path, sequence_pattern=None):
     try:
         count = int(meta['nb_frames'])
     except (ValueError, TypeError, KeyError):
-        count = max(1, int(round(float(meta.get('duration', 0) or 0) * fps)))
-    audio = {}
-    try:
-        audio_out = run([
-            ffprobe, '-v', 'error', '-select_streams', 'a:0',
-            '-show_entries',
-            'stream=codec_name,channels,channel_layout,sample_rate,bit_rate',
-            '-of', 'default=noprint_wrappers=1', path])
-        audio = dict(line.split('=', 1) for line in audio_out.splitlines()
-                     if '=' in line)
-        if audio.get('channels'):
-            audio['channels'] = int(audio['channels'])
-    except (RuntimeError, TypeError, ValueError):
-        audio = {}
+        duration = meta.get('duration')
+        count = max(1, int(round(float(duration) * fps))) if duration not in (None, '', 'N/A') else 1
     return MediaInfo(path, int(meta['width']), int(meta['height']), fps, count,
                      audio=audio, fps_rational=fps_rational, metadata=metadata)
