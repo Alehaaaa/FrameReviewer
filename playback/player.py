@@ -15,6 +15,7 @@ from ..core.qtcompat import (QtCore, QtGui, Signal, HAVE_MULTIMEDIA,
                              QMediaPlayer, QMediaContent, QAudioOutput)
 from ..core import utils
 from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES, CACHE_OFF
+from .scrub_index import ScrubIndex
 
 REALTIME = 'realtime'
 PLAY_ALL = 'play_all'
@@ -25,10 +26,12 @@ AUDIO_DRIFT_SECONDS = 0.08
 class CacheSettings(object):
     """Cache preferences (memory budget, decode width, mode)."""
 
-    def __init__(self, cache_mb=2048, decode_width=2048, cache_mode=CACHE_LOOKAHEAD):
+    def __init__(self, cache_mb=2048, decode_width=2048, cache_mode=CACHE_LOOKAHEAD,
+                 scrub_previews=True):
         self.cache_mb = int(utils.clamp(int(cache_mb), 64, 65536))
         self.decode_width = int(utils.clamp(int(decode_width), 256, 8192))
         self.cache_mode = cache_mode if cache_mode in CACHE_MODES else CACHE_LOOKAHEAD
+        self.scrub_previews = bool(scrub_previews)
 
     @classmethod
     def from_settings(cls, settings=None):
@@ -36,7 +39,8 @@ class CacheSettings(object):
             return cls()
         return cls(settings.get_int('cache/memory_mb', 2048),
                    settings.get_int('cache/decode_width', 2048),
-                   settings.get_str('cache/mode', CACHE_LOOKAHEAD))
+                   settings.get_str('cache/mode', CACHE_LOOKAHEAD),
+                   settings.get_bool('cache/scrub_previews', True))
 
 
 class Player(QtCore.QObject):
@@ -66,6 +70,15 @@ class Player(QtCore.QObject):
         self._scrub_direction = 1
         self._show_scrub_samples = False
         self._scrub_sample_frame = None
+        self._scrub_index = None
+        self._scrub_index_timer = QtCore.QTimer(self)
+        self._scrub_index_timer.setSingleShot(True)
+        self._scrub_index_timer.setInterval(350)
+        self._scrub_index_timer.timeout.connect(self._start_scrub_index)
+        self._scrub_settle = QtCore.QTimer(self)
+        self._scrub_settle.setSingleShot(True)
+        self._scrub_settle.setInterval(75)
+        self._scrub_settle.timeout.connect(self._settle_scrub)
         self.loop_mode = LOOP
         self.playback_policy = REALTIME
         self.volume = 1.0
@@ -103,6 +116,8 @@ class Player(QtCore.QObject):
         self.surface.clear()
         files = display_files(info)
         movie = None if files else info.path
+        if movie and self.frame_count > 24 and self.cache_policy.scrub_previews:
+            self._scrub_index = ScrubIndex(self.ffmpeg, info)
         self.cache = FrameCache(
             self.ffmpeg, self.frame_count, self.fps, info.width, info.height,
             files=files, movie=movie, budget_mb=self.cache_policy.cache_mb,
@@ -186,17 +201,45 @@ class Player(QtCore.QObject):
         self._sync_audio(force=True)
         if self.cache is not None:
             self.cache.focus(self.current_frame, self.direction)
+        if self._scrub_index is not None:
+            self._scrub_index_timer.start()
 
     def toggle(self):
         self.pause() if self.playing else self.play()
 
     def scrub(self, frame, final=False):
+        if self.cache is None:
+            return
+        frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
         if frame != self.current_frame:
             self._scrub_direction = 1 if frame > self.current_frame else -1
         self._show_scrub_samples = not final
-        self.seek(frame, scrub=True, final=final)
+        self._scrub_settle.stop()
+        preview, image = None, None
+        if not final and self._scrub_index is not None and not self.cache.has(frame):
+            preview = self._scrub_index.read(frame, self._scrub_sample_frame)
+            if preview is not None:
+                image = QtGui.QImage.fromData(preview[1], 'JPEG')
+                if image.isNull():
+                    image = None
+        self.seek(frame, scrub=True, final=final, preview_only=image is not None)
+        if image is not None and self._show_scrub_samples and self.current_frame == frame:
+            self._on_scrub_sample(preview[0], image)
+            # Do not keep launching full-size seeks while an indexed drag is
+            # moving. If the pointer rests, refine without waiting for release.
+            self._scrub_settle.start()
 
-    def seek(self, frame, *, scrub=False, final=False):
+    def _settle_scrub(self):
+        cache = self.cache
+        if (cache is not None and self._show_scrub_samples and not self.playing
+                and not cache.has(self.current_frame)):
+            cache.scrub_focus(self.current_frame, self._scrub_direction, True)
+
+    def _start_scrub_index(self):
+        if not self.playing and self._scrub_index is not None:
+            self._scrub_index.start()
+
+    def seek(self, frame, *, scrub=False, final=False, preview_only=False):
         if self.cache is None:
             return
         frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
@@ -212,11 +255,12 @@ class Player(QtCore.QObject):
                 self._present(frame)
             if self.cache is not cache or self.current_frame != frame:
                 return
-            focus = getattr(cache, 'scrub_focus', None)
-            if focus is not None:
-                focus(frame, self._scrub_direction, final)
-            else:
-                cache.focus(frame, self._scrub_direction)
+            if not preview_only:
+                focus = getattr(cache, 'scrub_focus', None)
+                if focus is not None:
+                    focus(frame, self._scrub_direction, final)
+                else:
+                    cache.focus(frame, self._scrub_direction)
         else:
             self._clear_scrub_preview()
             cache.focus(frame, self.direction)
@@ -256,6 +300,19 @@ class Player(QtCore.QObject):
         if self.playing:
             self._restart_clock(self.current_frame)
 
+    def set_scrub_previews(self, enabled):
+        self.cache_policy.scrub_previews = bool(enabled)
+        if not enabled:
+            self._scrub_index_timer.stop()
+            if self._scrub_index is not None:
+                self._scrub_index.close()
+                self._scrub_index = None
+        elif (self._scrub_index is None and isinstance(self.cache, FrameCache)
+              and self.cache.movie and self.frame_count > 24):
+            self._scrub_index = ScrubIndex(self.ffmpeg, self.info)
+            if not self.playing:
+                self._scrub_index_timer.start()
+
     def set_cache_mode(self, mode):
         self.cache_policy.cache_mode = mode
         if self.cache is not None:
@@ -286,10 +343,12 @@ class Player(QtCore.QObject):
             # Give look-ahead a brief head start, but do not stall for a full cache.
             if not self.cache.has(self.current_frame):
                 return
-            target = self.current_frame + step
-            ahead = (self.cache.mode == CACHE_OFF or
-                     not self.in_frame <= target <= self.out_frame or
-                     self.cache.has(target))
+            # A small head start prevents a cold-start stall on large media;
+            # already-buffered playback starts on this very tick.
+            lead = min(6, max(2, round(self.fps * .10 * abs(self.speed))))
+            ahead = self.cache.mode == CACHE_OFF or all(
+                not self.in_frame <= n <= self.out_frame or self.cache.has(n)
+                for n in (self.current_frame + step * i for i in range(1, lead + 1)))
             if not ahead and time.perf_counter() - self._preroll < .15:
                 return
             self._preroll = None
@@ -350,7 +409,8 @@ class Player(QtCore.QObject):
     def _advance(self, frame):
         self.current_frame = frame
         cache = self.cache
-        cache.focus(frame, self.direction)
+        follow = getattr(cache, 'follow', cache.focus)
+        follow(frame, self.direction)
         if self.cache is cache and self.current_frame == frame:
             self._present(frame)
         if self.cache is cache and self.current_frame == frame:
@@ -371,6 +431,8 @@ class Player(QtCore.QObject):
             self._presented = frame
             if self.first_picture_ms is None and self._opened_at is not None:
                 self.first_picture_ms = round((time.perf_counter() - self._opened_at) * 1000)
+                if self._scrub_index is not None:
+                    self._scrub_index_timer.start()
             self.framePresented.emit(frame)
         return True
 
@@ -392,6 +454,7 @@ class Player(QtCore.QObject):
     def _clear_scrub_preview(self, disable=True):
         if disable:
             self._show_scrub_samples = False
+            self._scrub_settle.stop()
         if self._scrub_sample_frame is not None:
             self._scrub_sample_frame = None
             self.surface.clear_scrub_preview()
@@ -449,6 +512,10 @@ class Player(QtCore.QObject):
 
     def stop_all(self, wait=True):
         self._clear_scrub_preview()
+        self._scrub_index_timer.stop()
+        if self._scrub_index is not None:
+            self._scrub_index.close()
+            self._scrub_index = None
         self._timer.stop()
         self._preroll = None
         self._set_playing(False)

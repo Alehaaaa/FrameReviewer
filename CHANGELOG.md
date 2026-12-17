@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Build a capped, temporary, frame-addressed movie preview index during idle
+  time. Fast uncached drags display labelled samples without starting a full
+  decode for every mouse move; release always resolves the exact source frame.
+- Keep sequential decoding through short playback delays and add Fast,
+  Balanced and Sharp viewer decode presets without changing exports.
+
 - Speed up Maya startup: do not spawn media version checks for a single
   configured executable, and build the empty-state card only when needed.
 - Timeline drags prefer the latest target in either direction, preserve

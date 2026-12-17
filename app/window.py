@@ -254,6 +254,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.act_realtime.setChecked(playback_policy == 'realtime')
         self.act_play_all.setChecked(playback_policy == 'play_all')
         self.player.set_playback_policy(playback_policy)
+        self.act_scrub_previews.setChecked(self.cache_policy.scrub_previews)
+        decode_action = self.decode_actions.get(self.cache_policy.decode_width)
+        if decode_action is not None:
+            decode_action.setChecked(True)
         cache_mode = self.cache_policy.cache_mode
         self.cache_mode_actions[cache_mode].setChecked(True)
         self.player.set_cache_mode(cache_mode)
@@ -681,6 +685,17 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             checkable=True, checked=False)
         self._playback_policy_group.addAction(self.act_realtime)
         self._playback_policy_group.addAction(self.act_play_all)
+        decode_menu = play_menu.addMenu('Decode Resolution (Next Open)')
+        self._decode_group = QActionGroup(self)
+        self._decode_group.setExclusive(True)
+        self.decode_actions = {}
+        for width, label in ((1280, 'Fast · 1280 px'), (2048, 'Balanced · 2048 px'),
+                             (3840, 'Sharp · 3840 px')):
+            preset = action(decode_menu, label,
+                            lambda enabled, value=width: enabled and self._set_decode_width(value),
+                            checkable=True)
+            self._decode_group.addAction(preset)
+            self.decode_actions[width] = preset
         cache_menu = play_menu.addMenu('Cache')
         self._cache_mode_group = QActionGroup(self)
         self._cache_mode_group.setExclusive(True)
@@ -694,6 +709,12 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 checkable=True, checked=key == 'lookahead')
             self._cache_mode_group.addAction(cache_action)
             self.cache_mode_actions[key] = cache_action
+        cache_menu.addSeparator()
+        self.act_scrub_previews = action(
+            cache_menu, 'Instant Scrub Previews',
+            self._set_scrub_previews, checkable=True)
+        self.act_scrub_previews.setToolTip(
+            'Build temporary navigation previews without changing review or export frames.')
         # A source-owned interpretation choice, not a global preference. The
         # default explicitly keeps legacy skip-holes playback; other choices
         # play an actual signed source-frame timeline with visible holes.
@@ -2892,6 +2913,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'speed': player.speed, 'loop_mode': player.loop_mode,
             'timing': player.playback_policy,
             'load_to_first_picture_ms': player.first_picture_ms,
+            'scrub_index_samples': player._scrub_index.status()[0] if player._scrub_index else 0,
             'cache': None if cache is None else {
                 'mode': cache.mode,
                 'frames': sum(b - a + 1 for a, b in cache.cached_ranges()),
@@ -3112,6 +3134,14 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         act = self.speed_actions.get(value)
         if act is not None and not act.isChecked():
             act.setChecked(True)
+
+    def _set_decode_width(self, width):
+        self.cache_policy.decode_width = width
+        self.settings.set('cache/decode_width', width)
+
+    def _set_scrub_previews(self, enabled):
+        self.player.set_scrub_previews(enabled)
+        self.settings.set('cache/scrub_previews', bool(enabled))
 
     def _scrub_timeline(self, frame):
         if self.player.cache is None:

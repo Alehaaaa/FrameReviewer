@@ -220,6 +220,26 @@ class RealPlaybackTests(unittest.TestCase):
         self.assertEqual(cache.members[0].cached_ranges(), [])
         self.assertFalse(cache.has(40))
 
+    def test_temporary_jpeg_index_reads_exact_ordinals_and_closes(self):
+        from framereviewer.playback.scrub_index import ScrubIndex, MAX_BYTES
+        index = ScrubIndex(FFMPEG, self.info)
+        self.addCleanup(index.close)
+        self.assertIsNone(index.read(300))
+        index.start()
+        self.until(lambda: index.status()[1], timeout=10)
+        self.assertEqual(index.status()[0], 480)
+        self.assertLess(index._written, MAX_BYTES)
+        for frame in (0, 390, 14, 240, 479, 15):
+            sample, data = index.read(frame)
+            self.assertEqual(sample, frame)
+            image = QtGui.QImage.fromData(data, 'JPEG')
+            color = image.pixelColor(20, 20)
+            self.assertLessEqual(abs(color.red() - (frame % 256)), 4)
+            self.assertLessEqual(abs(color.green() - (frame // 256)), 4)
+        self.assertIsNone(index.read(240, previous=240))
+        index.close()
+        self.assertIsNone(index.read(240))
+
     def test_scrub_preview_never_becomes_the_committed_picture(self):
         from framereviewer.playback.player import Player
         from framereviewer.playback import player as player_module
