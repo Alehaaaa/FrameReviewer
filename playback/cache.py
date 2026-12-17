@@ -151,7 +151,7 @@ class _MovieDecoder(threading.Thread):
         width, height = self.size
         frame_bytes = width * height * 4
         args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
-                '-threads', '2', '-filter_threads', '1',
+                '-threads', str(self.cache.decode_threads), '-filter_threads', '1',
                 '-ss', '{:.6f}'.format(self.start_frame / self.fps), '-i', self.path,
                 '-an', '-sn', '-dn', '-map', '0:v:0',
                 '-frames:v', str(self.end - self.start_frame + 1),
@@ -210,6 +210,7 @@ class FrameCache(QtCore.QObject):
         self.missing_policy = missing_policy
         self.movie = movie
         self.size = decode_size(width, height, int(decode_width))
+        self.decode_threads = 4 if max(int(width), int(height)) >= 2560 else 2
         self.frame_bytes = self.size[0] * self.size[1] * 4
         self.budget = max(64, int(budget_mb)) * 1024 * 1024
         self.mode = mode if mode in CACHE_MODES else CACHE_LOOKAHEAD
@@ -300,6 +301,10 @@ class FrameCache(QtCore.QObject):
         self._playhead = frame
         self._direction = -1 if direction < 0 else 1
         self._schedule()
+
+    def resume_exact(self, frame, direction):
+        self._active = True
+        self.focus(frame, direction)
 
     def set_active(self, active):
         if bool(active) != self._active:
@@ -415,8 +420,11 @@ class FrameCache(QtCore.QObject):
         start, end = first, first
         if self.mode != CACHE_OFF and self._direction < 0:
             if self._playhead in self._frames:
+                # Long-GOP 4K cannot afford an input seek every twelve
+                # frames. Amortise it over a larger bounded reverse block.
+                limit = min(48, max(12, int(self.fps * .75)), max(2, self.capacity // 2))
                 while (start - 1 in self._wanted and start - 1 not in self._frames
-                       and first - start < 11):
+                       and first - start < limit - 1):
                     start -= 1
         elif self.mode != CACHE_OFF:
             end_limit = self._high if self._low <= first <= self._high else self.frame_count - 1

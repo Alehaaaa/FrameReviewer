@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Keep long-GOP 4K/60 responsive with faster exact seeks, larger bounded
+  reverse blocks, and labelled indexed reverse previews when ready.
+- Avoid reverse decoder starvation on cache misses and restore Maya 2024
+  (Qt 5) audio initialization.
+
 - Place numbered tracking points directly on the image in Position,
   Rotation/Scale, Affine, and Perspective modes. The chosen points drive the
   actual motion fit; missing points are held, never silently replaced.

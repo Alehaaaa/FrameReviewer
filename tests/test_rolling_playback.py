@@ -397,6 +397,62 @@ class RealPlaybackTests(unittest.TestCase):
             audio.assert_called_once_with(self.info.path)
             self.assertFalse(player._audio_timer.isActive())
 
+    def test_indexed_4k_reverse_presents_previews_then_commits_the_original(self):
+        from copy import copy
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        surface = Mock()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        exact, preview = [], []
+        player.framePresented.connect(exact.append)
+        player.playbackPreviewPresented.connect(preview.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(copy(self.info))
+        self.until(lambda: player.cache.has(0))
+        player._scrub_index.start()
+        self.until(lambda: player._scrub_index.is_frame_complete(), timeout=12)
+        # Keep the byte-identifiable lossless fixture small, but exercise
+        # the same proxy-eligibility and presentation path as 4K/60 footage.
+        player.info.width = 3840
+        player.fps = 60
+        player.seek(200)
+        self.until(lambda: player._presented == 200)
+        player.set_speed(-1)
+        player.play()
+        self.until(lambda: len(preview) >= 5)
+        self.assertEqual(preview[:5], [200, 199, 198, 197, 196])
+        self.assertEqual(exact[-1], 200)
+        self.assertFalse(player.cache._active)
+        player.pause()
+        expected = player.current_frame
+        self.until(lambda: player._presented == expected)
+        self.assertEqual(exact[-1], expected)
+        self.assertTrue(player.cache._active)
+        self.assertFalse(player._reverse_proxy)
+        surface.clear_scrub_preview.assert_called()
+
+    def test_cold_reverse_without_preview_does_not_skip_the_waiting_frame(self):
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        player = Player(FFMPEG, Mock())
+        player.cache_policy.scrub_previews = False
+        self.addCleanup(player.shutdown)
+        shown = []
+        player.framePresented.connect(shown.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        player.seek(285)
+        self.until(lambda: player._presented == 285)
+        player.set_speed(-1)
+        player.play()
+        self.until(lambda: len(shown) >= 7)
+        self.assertEqual(shown[-7:], list(range(285, 278, -1)))
+
     def test_play_all_advances_with_cache_off(self):
         from framereviewer.playback.player import CacheSettings, Player, PLAY_ALL
         from framereviewer.playback import player as player_module

@@ -11,7 +11,7 @@ from __future__ import absolute_import
 
 import time
 
-from ..core.qtcompat import QtCore, QtGui, Signal, multimedia
+from ..core.qtcompat import QtCore, QtGui, Signal, multimedia, IS_QT5
 from ..core import utils
 from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES, CACHE_OFF
 from .scrub_index import ScrubIndex
@@ -47,6 +47,7 @@ class CacheSettings(object):
 class Player(QtCore.QObject):
     frameChanged = Signal(int)
     framePresented = Signal(int)
+    playbackPreviewPresented = Signal(int)
     playingChanged = Signal(bool)
     loaded = Signal()
     cacheChanged = Signal(object, object)
@@ -71,6 +72,7 @@ class Player(QtCore.QObject):
         self._scrub_direction = 1
         self._show_scrub_samples = False
         self._scrub_sample_frame = None
+        self._reverse_proxy = False
         self._scrub_index = None
         self._scrub_index_timer = QtCore.QTimer(self)
         self._scrub_index_timer.setSingleShot(True)
@@ -109,6 +111,11 @@ class Player(QtCore.QObject):
 
     # -- loading ---------------------------------------------------------
     def load(self, info, audio_route=None):
+        # A re-open of the unchanged test clip can reuse its temporary index.
+        previous = self._scrub_index
+        reuse = previous is not None and previous.matches(info) and self.cache_policy.scrub_previews
+        if reuse:
+            self._scrub_index = None
         self.stop_all()
         self._opened_at = time.perf_counter()
         self.first_picture_ms = None
@@ -123,7 +130,9 @@ class Player(QtCore.QObject):
         files = display_files(info)
         movie = None if files else info.path
         if movie and self.frame_count > 24 and self.cache_policy.scrub_previews:
-            self._scrub_index = ScrubIndex(self.ffmpeg, info)
+            self._scrub_index = previous if reuse else ScrubIndex(self.ffmpeg, info)
+        elif reuse:
+            previous.close()
         self.cache = FrameCache(
             self.ffmpeg, self.frame_count, self.fps, info.width, info.height,
             files=files, movie=movie, budget_mb=self.cache_policy.cache_mb,
@@ -182,7 +191,7 @@ class Player(QtCore.QObject):
                 self.errorText.emit('QtMultimedia unavailable; picture playback still works.')
                 return
             self._audio = api['QMediaPlayer'](self)
-            if api['QAudioOutput'] is not None:
+            if not IS_QT5 and api['QAudioOutput'] is not None:
                 self._audio_output = api['QAudioOutput'](self)
                 self._audio.setAudioOutput(self._audio_output)
                 self._audio.setSource(QtCore.QUrl.fromLocalFile(path))
@@ -204,9 +213,10 @@ class Player(QtCore.QObject):
             self.seek(self.in_frame)
         elif self.direction < 0 and self.current_frame <= self.in_frame:
             self.seek(self.out_frame)
-        self.cache.focus(self.current_frame, self.direction)
-        self._preroll = time.perf_counter()
         self._set_playing(True)
+        if not self._start_reverse_preview():
+            self.cache.focus(self.current_frame, self.direction)
+            self._preroll = time.perf_counter()
         self._timer.start()
         self._tick()
 
@@ -215,7 +225,9 @@ class Player(QtCore.QObject):
         self._preroll = None
         self._set_playing(False)
         self._sync_audio(force=True)
-        if self.cache is not None:
+        if self._reverse_proxy:
+            self._finish_reverse_preview()
+        elif self.cache is not None:
             self.cache.focus(self.current_frame, self.direction)
         if self._scrub_index is not None:
             self._scrub_index_timer.start()
@@ -251,6 +263,47 @@ class Player(QtCore.QObject):
                 and not cache.has(self.current_frame)):
             cache.scrub_focus(self.current_frame, self._scrub_direction, True)
 
+    def _can_use_reverse_preview(self):
+        return (self.direction < 0 and self.loop_mode == LOOP
+                and self.playback_policy == REALTIME
+                and isinstance(self.cache, FrameCache) and self.cache.movie
+                and self._scrub_index is not None and self._scrub_index.is_frame_complete()
+                and self.info is not None and self.fps >= 48
+                and max(self.info.width, self.info.height) >= 2560
+                and hasattr(self.surface, 'set_playback_preview'))
+
+    def _start_reverse_preview(self):
+        if not self._can_use_reverse_preview():
+            return False
+        self._reverse_proxy = True
+        self._preroll = None
+        self.cache.set_active(False)
+        self._restart_clock(self.current_frame)
+        self._show_reverse_frame(self.current_frame)
+        return True
+
+    def _finish_reverse_preview(self):
+        if not self._reverse_proxy:
+            return
+        self._reverse_proxy = False
+        self._presented = None
+        self._preroll = time.perf_counter() if self.playing else None
+        if self.cache is not None:
+            self.cache.resume_exact(self.current_frame, self.direction)
+
+    def _show_reverse_frame(self, frame):
+        sample = self._scrub_index.read(frame) if self._scrub_index is not None else None
+        image = QtGui.QImage.fromData(sample[1], 'JPEG') if sample else QtGui.QImage()
+        if image.isNull():
+            self._finish_reverse_preview()
+            return
+        self._scrub_sample_frame = frame
+        self.current_frame = frame
+        self.surface.set_playback_preview(QtGui.QPixmap.fromImage(image), frame)
+        if self._reverse_proxy:
+            self.playbackPreviewPresented.emit(frame)
+            self.frameChanged.emit(frame)
+
     def _start_scrub_index(self):
         if not self.playing and self._scrub_index is not None:
             self._scrub_index.start()
@@ -259,6 +312,10 @@ class Player(QtCore.QObject):
         if self.cache is None:
             return
         frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
+        if self._reverse_proxy:
+            self._restart_clock(frame)
+            self._show_reverse_frame(frame)
+            return
         previous = self.current_frame
         self.current_frame = frame
         if self.playing:
@@ -299,6 +356,8 @@ class Player(QtCore.QObject):
 
     def set_loop_mode(self, mode):
         self.loop_mode = mode if mode in (ONCE, LOOP, PING_PONG) else LOOP
+        if self._reverse_proxy and not self._can_use_reverse_preview():
+            self._finish_reverse_preview()
         if self.cache is not None:
             self.cache.set_range(self.in_frame, self.out_frame, self.loop)
 
@@ -306,19 +365,26 @@ class Player(QtCore.QObject):
         self.speed = float(speed) or 1.0
         if self.playing:
             self.direction = -1 if self.speed < 0 else 1
-            if self.cache is not None:
+            if self._reverse_proxy:
+                if not self._can_use_reverse_preview():
+                    self._finish_reverse_preview()
+            elif not self._start_reverse_preview() and self.cache is not None:
                 self.cache.focus(self.current_frame, self.direction)
+                self._preroll = time.perf_counter()
             self._restart_clock(self.current_frame)
             self._sync_audio(force=True)
 
     def set_playback_policy(self, policy):
         self.playback_policy = PLAY_ALL if policy == PLAY_ALL else REALTIME
+        if self._reverse_proxy and not self._can_use_reverse_preview():
+            self._finish_reverse_preview()
         if self.playing:
             self._restart_clock(self.current_frame)
 
     def set_scrub_previews(self, enabled):
         self.cache_policy.scrub_previews = bool(enabled)
         if not enabled:
+            self._finish_reverse_preview()
             self._scrub_index_timer.stop()
             if self._scrub_index is not None:
                 self._scrub_index.close()
@@ -354,6 +420,14 @@ class Player(QtCore.QObject):
         if not self.playing or self.cache is None:
             return
         step = self.direction
+        if self._reverse_proxy:
+            elapsed = time.perf_counter() - self._anchor_time
+            offset = int(elapsed * self.fps * abs(self.speed))
+            span = max(1, self.out_frame - self.in_frame + 1)
+            target = self.in_frame + (self._anchor_frame - self.in_frame - offset) % span
+            if target != self.current_frame:
+                self._show_reverse_frame(target)
+            return
         if self._preroll is not None:
             # Hold image/audio at the requested frame until picture exists.
             # Give look-ahead a brief head start, but do not stall for a full cache.
@@ -365,13 +439,13 @@ class Player(QtCore.QObject):
             ahead = self.cache.mode == CACHE_OFF or all(
                 not self.in_frame <= n <= self.out_frame or self.cache.has(n)
                 for n in (self.current_frame + step * i for i in range(1, lead + 1)))
-            if not ahead and time.perf_counter() - self._preroll < .15:
+            if not ahead and time.perf_counter() - self._preroll < (.75 if step < 0 else .15):
                 return
             self._preroll = None
             self._restart_clock(self.current_frame)
             self._sync_audio(force=True)
             return
-        if self.playback_policy == PLAY_ALL:
+        if self.playback_policy == PLAY_ALL or step < 0:
             elapsed = time.perf_counter() - self._anchor_time
             if elapsed < 1.0 / (self.fps * abs(self.speed)):
                 return
@@ -380,12 +454,23 @@ class Player(QtCore.QObject):
                 return
             target = self._wrapped(target)
             if not self.cache.has(target):
-                # Off mode intentionally never prefetches the next frame.
-                self.cache.focus(target, self.direction)
+                # An exact reverse decode is silent. Do not advance its
+                # clock past not-yet-decoded frames and repeatedly kill the
+                # long-GOP seek that would supply them.
+                if self.cache.mode == CACHE_OFF:
+                    self.cache.focus(target, self.direction)
                 self._mute_while_buffering(True)
                 return
             self._mute_while_buffering(False)
-            self._restart_clock(target)
+            if step < 0 and self.playback_policy == REALTIME:
+                # Keep the cadence, allowing small timer jitter to cancel
+                # rather than rounding every step to another timer tick.
+                now = time.perf_counter()
+                interval = 1.0 / (self.fps * abs(self.speed))
+                self._anchor_time = max(now - interval * .4, self._anchor_time + interval)
+                self._anchor_frame = target
+            else:
+                self._restart_clock(target)
             self._advance(target)
             return
         elapsed = time.perf_counter() - self._anchor_time
@@ -530,6 +615,7 @@ class Player(QtCore.QObject):
             self.playingChanged.emit(value)
 
     def stop_all(self, wait=True):
+        self._reverse_proxy = False
         self._audio_timer.stop()
         self._audio_path = None
         self._clear_scrub_preview()

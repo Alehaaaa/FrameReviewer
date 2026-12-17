@@ -618,6 +618,13 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
 
     def set_scrub_preview(self, pixmap, source_frame):
         """Show a labelled drag sample above annotations, without editing them."""
+        self._set_temporary_picture(pixmap, 'Scrub preview · frame {}'.format(source_frame))
+
+    def set_playback_preview(self, pixmap, source_frame):
+        """A reduced-resolution but frame-addressed reverse playback picture."""
+        self._set_temporary_picture(pixmap, 'Reverse preview · frame {}'.format(source_frame))
+
+    def _set_temporary_picture(self, pixmap, label):
         if pixmap.isNull() or self._native.isEmpty():
             return
         if self._scrub_preview is None:
@@ -634,7 +641,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._scrub_preview.setPixmap(pixmap)
         self._apply_frame_transform(self._scrub_preview)
         self._scrub_preview.show()
-        self._scrub_badge.setText('Scrub preview · frame {}'.format(source_frame))
+        self._scrub_badge.setText(label)
         self._scrub_badge.adjustSize()
         self._scrub_badge.show()
         self._scrub_badge.raise_()

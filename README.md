@@ -885,6 +885,13 @@ during an uncached drag, refines when you pause the pointer, and always asks
 the original for the exact frame on release. Until the index is ready, the
 normal decoder still handles the drag.
 
+On high-frame-rate 4K-class movies, looped real-time reverse playback uses a
+labelled, frame-addressed reverse preview once the temporary index is complete.
+It plays the correct frame order at reduced resolution; pause returns to the
+exact original picture. **Play All Frames** uses the original decoder instead.
+First-time jumps on long-GOP source media still need to decode from a keyframe.
+Reopening the unchanged clip in the same window reuses its prepared index.
+
 For demanding sources, **Playback → Decode Resolution (Next Open) → Fast**
 reduces the review decode width to 1280 px. Balanced (2048 px) remains the
 default, and Sharp (up to 3840 px) is for inspection. This affects the viewer,
@@ -1035,3 +1042,15 @@ another parallel collection to `app/window.py`.
 ## Status
 
 Active Maya pipeline tool. Playback and tracking changes should be verified within the specific Maya build and with representative studio footage before broader deployment.
+
+
+### 4K playback stress fixture
+
+Use a synthetic 24-second, 3840 × 2160 H.264 MP4 at 60 fps with long GOPs.
+`tools/benchmark_4k_playback.py` opens the real window in the Maya Python/Qt
+runtime using isolated preferences and an offscreen display. It records
+viewport paints, original-frame delivery, indexed previews, and RAM window
+size separately. Run it with Maya's `mayapy`, passing the parent directory
+containing `framereviewer` and the test MP4. Use `--soak 60` for one minute
+in each direction; `--include-lanes --startup-play` includes the startup
+cost of thumbnails and waveform generation.

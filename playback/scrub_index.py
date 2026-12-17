@@ -23,6 +23,8 @@ class ScrubIndex(object):
     def __init__(self, ffmpeg, info):
         self.ffmpeg, self.path = ffmpeg, info.path
         self.count = max(1, info.frame_count)
+        self.preview_side = 720 if max(info.width, info.height) >= 2560 else PREVIEW_SIDE
+        self._signature = self._source_signature(info.path)
         self.stride = max(1, (self.count + MAX_SAMPLES - 1) // MAX_SAMPLES)
         self._file = None
         self._lock = threading.Lock()
@@ -32,6 +34,23 @@ class ScrubIndex(object):
         self._started = False
         self._finished = False
         self._closed = False
+
+    @staticmethod
+    def _source_signature(path):
+        try:
+            st = os.stat(path)
+            return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+
+    def matches(self, info):
+        return (self.path == info.path and self.count == info.frame_count
+                and self._signature is not None
+                and self._signature == self._source_signature(info.path))
+
+    def is_frame_complete(self):
+        with self._lock:
+            return self.stride == 1 and len(self._entries) == self.count and not self._closed
 
     def start(self):
         with self._lock:
@@ -82,13 +101,14 @@ class ScrubIndex(object):
         return True
 
     def _build(self):
-        vf = 'scale={0}:{0}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear'.format(PREVIEW_SIDE)
+        vf = 'scale={0}:{0}:force_original_aspect_ratio=decrease:force_divisible_by=2:flags=fast_bilinear'.format(self.preview_side)
         if self.stride > 1:
             vf = 'select=not(mod(n\\,{})),'.format(self.stride) + vf
         args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
-                '-threads', '1', '-filter_threads', '1', '-i', self.path,
+                '-threads', '2' if self.preview_side > PREVIEW_SIDE else '1',
+                '-filter_threads', '1', '-i', self.path,
                 '-map', '0:v:0', '-map_metadata', '-1', '-an', '-vsync', '0',
-                '-vf', vf, '-threads', '1', '-c:v', 'mjpeg', '-q:v', '7',
+                '-vf', vf, '-threads', '1', '-c:v', 'mjpeg', '-q:v', '8',
                 '-pix_fmt', 'yuvj420p', '-frames:v',
                 str((self.count + self.stride - 1) // self.stride),
                 '-f', 'image2pipe', 'pipe:1']
