@@ -5,7 +5,7 @@ MAX_LOOKAHEAD_FRAMES = 96
 
 
 def planned_frames(frame, direction, low, high, count, fps, capacity,
-                   mode, loop, *, prefetch_only=False):
+                   mode, loop, *, prefetch_only=False, scrub=False):
     """Return playback-priority order, including a small scrub-back tail."""
     if mode == 'off':
         return [frame]
@@ -19,7 +19,7 @@ def planned_frames(frame, direction, low, high, count, fps, capacity,
         return [frame] + [i for i in range(low, high + 1) if i != frame]
     limit = min(span, capacity, MAX_LOOKAHEAD_FRAMES,
                 max(2, int(LOOKAHEAD_SECONDS * fps)))
-    behind = min(limit // 4, (frame - low if direction > 0 else high - frame))
+    behind = min(limit // (2 if scrub else 4), (frame - low if direction > 0 else high - frame))
     result = [frame]
     step = direction
     current = frame

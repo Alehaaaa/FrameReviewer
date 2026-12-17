@@ -21,6 +21,8 @@ from __future__ import absolute_import
 import os
 import subprocess
 import threading
+import time
+from functools import lru_cache
 
 from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import media_environment, _no_window_kwargs
@@ -34,8 +36,14 @@ CACHE_MODES = (CACHE_OFF, CACHE_REGION, CACHE_LOOKAHEAD)
 DEFAULT_CACHE_MB = 2048
 DEFAULT_DECODE_WIDTH = 2048
 PENDING_FRAMES = 4
-QT_READABLE = tuple('.' + bytes(f).decode('ascii').lower()
-                    for f in QtGui.QImageReader.supportedImageFormats())
+SCRUB_RESTART_SECONDS = .040
+SCRUB_FIRST_SAMPLE_SECONDS = .125
+
+
+@lru_cache(maxsize=1)
+def _qt_readable():
+    return frozenset('.' + bytes(f).decode('ascii').lower()
+                     for f in QtGui.QImageReader.supportedImageFormats())
 
 
 def contiguous_ranges(frames):
@@ -84,7 +92,7 @@ def read_image(path, size, ffmpeg=None):
     """Read one still, scaled to ``size`` (thread-safe)."""
     if not path or not os.path.isfile(path):
         return QtGui.QImage()
-    if os.path.splitext(path)[1].lower() in QT_READABLE:
+    if os.path.splitext(path)[1].lower() in _qt_readable():
         reader = QtGui.QImageReader(path)
         reader.setAutoTransform(True)
         if size:
@@ -151,20 +159,16 @@ class _MovieDecoder(threading.Thread):
                 '-threads', '1', '-vsync', '0', '-pix_fmt', 'bgra',
                 '-f', 'rawvideo', 'pipe:1']
         kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                      bufsize=0, env=media_environment())
+                      bufsize=256 * 1024, env=media_environment())
         kwargs.update(_no_window_kwargs())
         try:
             self._proc = subprocess.Popen(args, **kwargs)
             stream = self._proc.stdout
+            data = bytearray(frame_bytes)
             while self.position <= self.end and self.cache._movie_slot(self):
-                data = bytearray(frame_bytes)
-                view = memoryview(data)
-                read = 0
-                while read < frame_bytes:
-                    n = stream.readinto(view[read:])
-                    if not n:
-                        break
-                    read += n
+                # BufferedReader does the exact-length pipe copy in C. Reuse
+                # the staging array; QImage owns a copy before the next read.
+                read = stream.readinto(data)
                 if read != frame_bytes:
                     if not self.stopped:
                         self.cache._decoder_failed(self.generation,
@@ -189,6 +193,7 @@ class _MovieDecoder(threading.Thread):
 class FrameCache(QtCore.QObject):
     """Decoded frames for one source, filled around the playhead."""
 
+    scrubSample = Signal(int, object)  # displayed only as a transient drag preview
     frameReady = Signal(int)          # GUI thread: a frame became available
     changed = Signal(object, object)  # cached ranges, wanted window
     failed = Signal(str)
@@ -225,6 +230,13 @@ class FrameCache(QtCore.QObject):
         self._loop = True
         self._closed = False
         self._pending = []
+        self._scrubbing = False
+        self._scrub_final = False
+        self._scrub_sample = None
+        self._last_decoder_start = 0.0
+        self._seek_timer = QtCore.QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.timeout.connect(self._schedule)
         self._flush = QtCore.QTimer(self)
         self._flush.setInterval(8)
         self._flush.timeout.connect(self._flush_delivered)
@@ -259,7 +271,23 @@ class FrameCache(QtCore.QObject):
 
     def focus(self, frame, direction=1):
         """Tell the cache where the playhead is and which way it moves."""
-        self._playhead = max(0, min(int(frame), self.frame_count - 1))
+        self._scrubbing = self._scrub_final = False
+        self._seek_timer.stop()
+        self._set_focus(frame, direction)
+
+    def scrub_focus(self, frame, direction, final=False):
+        # A fresh pointer press should not inherit the previous drag's delay.
+        if not self._scrubbing or self._scrub_final:
+            self._last_decoder_start = 0.0
+        self._scrubbing = True
+        self._scrub_final = bool(final)
+        if final:
+            self._seek_timer.stop()
+        self._set_focus(frame, direction)
+
+    def _set_focus(self, frame, direction):
+        frame = max(0, min(int(frame), self.frame_count - 1))
+        self._playhead = frame
         self._direction = -1 if direction < 0 else 1
         self._schedule()
 
@@ -277,11 +305,13 @@ class FrameCache(QtCore.QObject):
     def shutdown(self):
         self._closed = True
         self._flush.stop()
+        self._seek_timer.stop()
         self._generation += 1
         self._stop_decoder()
         with self._condition:
             self._queue = []
             self._pending = []
+            self._scrub_sample = None
             self._condition.notify_all()
         self._frames.clear()
 
@@ -291,7 +321,7 @@ class FrameCache(QtCore.QObject):
         return planned_frames(self._playhead, self._direction, self._low,
                               self._high, self.frame_count, self.fps,
                               self.capacity, self.mode, self._loop,
-                              prefetch_only=prefetch_only)
+                              prefetch_only=prefetch_only, scrub=self._scrubbing)
 
     def _publish(self, wanted):
         # Report only resident decoded frames. A wrapped target is not one
@@ -345,8 +375,10 @@ class FrameCache(QtCore.QObject):
                 return  # No endless FFmpeg respawn on a truncated file.
             self._failed_frame = None
         if decoder is not None and not decoder.stopped:
+            reuse_distance = max(8, int(self.fps * .75)) if self._scrubbing else 2
             if (decoder.position <= first <= decoder.end and
-                    (self._direction < 0 or first - decoder.position <= 2)):
+                    (first - decoder.position <= reuse_distance or
+                     (self._direction < 0 and not self._scrubbing))):
                 if first > decoder.ceiling:
                     ceiling = first
                     while ceiling + 1 in self._wanted and ceiling < decoder.end:
@@ -355,6 +387,17 @@ class FrameCache(QtCore.QObject):
                         decoder.ceiling = ceiling
                         self._condition.notify_all()
                 return
+            if self._scrubbing and not self._scrub_final:
+                # Give a cold decoder a chance to produce a real sample;
+                # otherwise every mouse move aborts FFmpeg during startup.
+                interval = (SCRUB_FIRST_SAMPLE_SECONDS
+                            if decoder.position == decoder.start_frame
+                            else SCRUB_RESTART_SECONDS)
+                remaining = interval - (time.monotonic() - self._last_decoder_start)
+                if remaining > 0:
+                    if not self._seek_timer.isActive():
+                        self._seek_timer.start(max(1, int(remaining * 1000) + 1))
+                    return
             self._stop_decoder()
         # A jump to a reverse frame needs that exact frame immediately. Once
         # visible, fill a short reverse block using one forward decoder.
@@ -376,6 +419,7 @@ class FrameCache(QtCore.QObject):
         self._generation += 1
         self._decoder = _MovieDecoder(self, self.ffmpeg, self.movie, self.fps,
                                       start, end, self.size, self._generation, ceiling)
+        self._last_decoder_start = time.monotonic()
         self._decoder.start()
 
     def _movie_slot(self, decoder):
@@ -444,8 +488,16 @@ class FrameCache(QtCore.QObject):
         with self._condition:
             frame = decoder.position
             if (not self._closed and decoder.generation == self._generation and
-                    not decoder.stopped and frame in self._wanted):
-                self._pending.append((decoder.generation, frame, image))
+                    not decoder.stopped):
+                if frame in self._wanted:
+                    self._pending.append((decoder.generation, frame, image))
+                if self._scrubbing and not self._scrub_final:
+                    # Keep only the nearest sample since the last GUI tick.
+                    # It never contributes to the exact-frame cache bar.
+                    sample = self._scrub_sample
+                    if (sample is None or sample[0] != decoder.generation or
+                            abs(frame - self._playhead) <= abs(sample[1] - self._playhead)):
+                        self._scrub_sample = (decoder.generation, frame, image)
             decoder.position += 1
 
     def _decoder_failed(self, generation, message):
@@ -456,11 +508,12 @@ class FrameCache(QtCore.QObject):
     def _flush_delivered(self):
         with self._condition:
             pending, self._pending = self._pending, []
+            sample, self._scrub_sample = self._scrub_sample, None
             self._condition.notify_all()
         decoder_done = self._decoder is not None and self._decoder.stopped
         if decoder_done:
             self._decoder = None
-        if not pending and not decoder_done:
+        if not pending and not decoder_done and sample is None:
             # A sequence worker can finish just as a new focus is scheduled.
             # Retry any still-queued work after its thread has exited.
             if self._queue:
@@ -483,4 +536,7 @@ class FrameCache(QtCore.QObject):
         for frame in ready:
             if not self._closed and frame in self._frames:
                 self.frameReady.emit(frame)
+        if (sample is not None and not self._closed and self._scrubbing and
+                not self._scrub_final and sample[0] == self._generation):
+            self.scrubSample.emit(sample[1], sample[2])
         self._schedule()

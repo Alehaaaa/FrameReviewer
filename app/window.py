@@ -72,8 +72,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)
         self.setAcceptDrops(True)
 
-        self.ffmpeg = ffmpegtools.find_binary('ffmpeg')
-        self.ffprobe = ffmpegtools.find_binary('ffprobe')
+        self.ffmpeg = ffmpegtools.find_binary('ffmpeg', verify=False)
+        self.ffprobe = ffmpegtools.find_binary('ffprobe', verify=False)
 
         self.info = None
         # A/B review: a user-set reference clip and the latest playblast, which
@@ -1530,7 +1530,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.surface.mediaDropped.connect(self._open_dropped)
         self.surface.importRequested.connect(self._choose_media)
         self.surface.edited.connect(self._on_surface_edited)
-        self.timeline.scrubbed.connect(self._scrub)
+        self.timeline.scrubbed.connect(self._scrub_timeline)
+        self.timeline.scrubFinished.connect(self._finish_timeline_scrub)
         custom_menu = getattr(QtCore.Qt, 'CustomContextMenu', None)
         if custom_menu is None:
             custom_menu = QtCore.Qt.ContextMenuPolicy.CustomContextMenu
@@ -3111,6 +3112,20 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         act = self.speed_actions.get(value)
         if act is not None and not act.isChecked():
             act.setChecked(True)
+
+    def _scrub_timeline(self, frame):
+        if self.player.cache is None:
+            return
+        self._navigation_generation += 1
+        if self._restoring_scene_state:
+            scene_state.invalidate_pending_restore(self)
+        if self.player.playing:
+            self.player.pause()
+        self.player.scrub(frame)
+
+    def _finish_timeline_scrub(self, frame):
+        if self.player.cache is not None:
+            self.player.scrub(frame, final=True)
 
     def _scrub(self, frame):
         self._navigation_generation += 1

@@ -55,7 +55,7 @@ def _no_window_kwargs():
     return {}
 
 
-def find_binary(name):
+def find_binary(name, verify=True):
     """Prefer a working binary over broken studio PATH entries."""
     exe = name + ('.exe' if sys.platform == 'win32' else '')
     # Preserve old per-machine settings after the FrameReviewer rename, while
@@ -71,10 +71,17 @@ def find_binary(name):
             candidates.append(found)
         for directory in _EXTRA_DIRS:
             candidates.append(os.path.join(directory, exe))
+    # Finder/homebrew symlinks may point at the same executable. When this
+    # machine has one unambiguous tool, let the first real media operation
+    # validate it rather than running two subprocesses before showing the UI.
+    executable = {}
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            executable.setdefault(os.path.realpath(candidate), candidate)
+    if not verify and len(executable) == 1:
+        return next(iter(executable.values()))
     tried = []
-    for candidate in dict.fromkeys(candidates):
-        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
-            continue
+    for candidate in executable.values():
         try:
             kwargs = dict(stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                           env=media_environment())

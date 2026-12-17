@@ -220,6 +220,58 @@ class RealPlaybackTests(unittest.TestCase):
         self.assertEqual(cache.members[0].cached_ranges(), [])
         self.assertFalse(cache.has(40))
 
+    def test_scrub_preview_never_becomes_the_committed_picture(self):
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import patch
+
+        class Surface:
+            def __init__(self):
+                self.previews = []
+                self.active_preview = False
+                self.image = None
+
+            def set_native_size(self, *_):
+                pass
+
+            def clear(self):
+                pass
+
+            def set_display(self, pixmap):
+                self.image = pixmap.toImage()
+
+            def set_scrub_preview(self, pixmap, frame):
+                self.previews.append(frame)
+                self.active_preview = True
+
+            def clear_scrub_preview(self):
+                self.active_preview = False
+
+        surface = Surface()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        shown = []
+        player.framePresented.connect(shown.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        self.until(lambda: player.cache.has(25))
+        player.scrub(17)
+        self.assertEqual(shown[-1], 17)  # Synchronous forward cache hit.
+        player.scrub(12)
+        self.assertEqual(shown[-1], 12)  # And synchronous backwards cache hit.
+        player.scrub(390)
+        sample = QtGui.QImage(96, 54, QtGui.QImage.Format_RGB32)
+        sample.fill(QtGui.QColor(144, 1, 0))
+        player._on_scrub_sample(400, sample)
+        self.assertEqual(surface.previews, [400])
+        self.assertTrue(surface.active_preview)
+        self.assertEqual(shown[-1], 12)
+        player.scrub(390, final=True)
+        self.until(lambda: shown[-1] == 390)
+        self.assertFalse(surface.active_preview)
+        color = surface.image.pixelColor(0, 0)
+        self.assertEqual((color.red(), color.green()), (134, 1))
+
     def test_play_all_advances_with_cache_off(self):
         from framereviewer.playback.player import CacheSettings, Player, PLAY_ALL
         from framereviewer.playback import player as player_module

@@ -63,6 +63,9 @@ class Player(QtCore.QObject):
         self.playing = False
         self.speed = 1.0
         self.direction = 1
+        self._scrub_direction = 1
+        self._show_scrub_samples = False
+        self._scrub_sample_frame = None
         self.loop_mode = LOOP
         self.playback_policy = REALTIME
         self.volume = 1.0
@@ -94,6 +97,7 @@ class Player(QtCore.QObject):
         self.fps = max(0.001, float(info.fps))
         self.frame_count = max(1, int(info.frame_count))
         self.current_frame = 0
+        self._scrub_direction = 1
         self.in_frame, self.out_frame = 0, self.frame_count - 1
         self.surface.set_native_size(info.width, info.height)
         self.surface.clear()
@@ -121,6 +125,7 @@ class Player(QtCore.QObject):
         self.fps = max(0.001, float(fps))
         self.frame_count = max(1, int(frame_count))
         self.current_frame = 0
+        self._scrub_direction = 1
         self.in_frame, self.out_frame = 0, self.frame_count - 1
         self.surface.set_native_size(width, height)
         self.surface.clear()
@@ -133,11 +138,14 @@ class Player(QtCore.QObject):
 
     def _attach_cache(self):
         self.cache.frameReady.connect(self._on_frame_ready)
+        if hasattr(self.cache, 'scrubSample'):
+            self.cache.scrubSample.connect(self._on_scrub_sample)
         self.cache.changed.connect(self.cacheChanged)
         self.cache.failed.connect(self._on_cache_failed)
         self.cache.set_range(self.in_frame, self.out_frame, self.loop)
 
     def _on_cache_failed(self, message):
+        self._clear_scrub_preview()
         self.pause()
         self.errorText.emit(message)
 
@@ -159,6 +167,7 @@ class Player(QtCore.QObject):
     def play(self):
         if self.cache is None or self.playing:
             return
+        self._clear_scrub_preview()
         self.direction = -1 if self.speed < 0 else 1
         if self.direction > 0 and self.current_frame >= self.out_frame:
             self.seek(self.in_frame)
@@ -181,19 +190,40 @@ class Player(QtCore.QObject):
     def toggle(self):
         self.pause() if self.playing else self.play()
 
-    def seek(self, frame):
+    def scrub(self, frame, final=False):
+        if frame != self.current_frame:
+            self._scrub_direction = 1 if frame > self.current_frame else -1
+        self._show_scrub_samples = not final
+        self.seek(frame, scrub=True, final=final)
+
+    def seek(self, frame, *, scrub=False, final=False):
         if self.cache is None:
             return
         frame = int(utils.clamp(int(frame), 0, self.frame_count - 1))
+        previous = self.current_frame
         self.current_frame = frame
         if self.playing:
             self._preroll = time.perf_counter()
             self._mute_while_buffering(True)
         cache = self.cache
-        cache.focus(frame, self.direction)
-        if self.cache is cache and self.current_frame == frame:
-            self._present(frame)
-        if self.cache is cache and self.current_frame == frame:
+        # Cached scrubs present before doing any scheduling or cache painting.
+        if scrub:
+            if frame != self._presented:
+                self._present(frame)
+            if self.cache is not cache or self.current_frame != frame:
+                return
+            focus = getattr(cache, 'scrub_focus', None)
+            if focus is not None:
+                focus(frame, self._scrub_direction, final)
+            else:
+                cache.focus(frame, self._scrub_direction)
+        else:
+            self._clear_scrub_preview()
+            cache.focus(frame, self.direction)
+            if self.cache is cache and self.current_frame == frame:
+                self._present(frame)
+        if (self.cache is cache and self.current_frame == frame and
+                (not scrub or previous != frame)):
             self.frameChanged.emit(frame)
 
     def set_range(self, in_frame, out_frame):
@@ -333,6 +363,7 @@ class Player(QtCore.QObject):
         image = None if cache is None else cache.get(frame)
         if image is None:
             return False
+        self._clear_scrub_preview(disable=False)
         if self._presented != frame:
             self.surface.set_display(QtGui.QPixmap.fromImage(image))
             if self.cache is not cache or self.current_frame != frame:
@@ -342,6 +373,28 @@ class Player(QtCore.QObject):
                 self.first_picture_ms = round((time.perf_counter() - self._opened_at) * 1000)
             self.framePresented.emit(frame)
         return True
+
+    def _on_scrub_sample(self, frame, image):
+        if (not self._show_scrub_samples or self.playing or
+                self.cache is None or self.cache.has(self.current_frame)):
+            return
+        previous = (self._scrub_sample_frame if self._scrub_sample_frame is not None
+                    else self._presented)
+        if previous is not None and abs(frame - self.current_frame) >= abs(previous - self.current_frame):
+            return
+        show_preview = getattr(self.surface, 'set_scrub_preview', None)
+        if show_preview is not None:
+            self._scrub_sample_frame = frame
+            ruler = self.info.frame_mapping() if self.info is not None else None
+            show_preview(QtGui.QPixmap.fromImage(image),
+                         ruler.display_to_source(frame) if ruler else frame)
+
+    def _clear_scrub_preview(self, disable=True):
+        if disable:
+            self._show_scrub_samples = False
+        if self._scrub_sample_frame is not None:
+            self._scrub_sample_frame = None
+            self.surface.clear_scrub_preview()
 
     def _on_frame_ready(self, frame):
         if frame == self.current_frame and self._presented != frame:
@@ -395,6 +448,7 @@ class Player(QtCore.QObject):
             self.playingChanged.emit(value)
 
     def stop_all(self, wait=True):
+        self._clear_scrub_preview()
         self._timer.stop()
         self._preroll = None
         self._set_playing(False)

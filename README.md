@@ -841,6 +841,11 @@ bar shows only the decoded frames currently in RAM; thumbnails are separate.
 Forward movie playback keeps a single FFmpeg stream open, pausing reads when
 the window is full.
 
+Timeline drags display cached pictures synchronously in either direction.
+On a cold jump, the viewer can show a labelled intermediate scrub sample while
+decoding, then presents the exact requested frame on release. The transient
+sample never changes annotation frame identity or the timeline's RAM indicator.
+
 Explicit movie and sequence opens probe off the Maya UI thread. A movie uses
 one ffprobe call for both video and audio metadata. Optional thumbnails and
 waveform generation wait until the first picture is shown. Help → Playback

@@ -27,9 +27,11 @@ MIN_SECOND_TICK_GAP = 10.0  # At smaller scales, omit the ruler altogether.
 
 class MarkedTimelineSlider(QtWidgets.QWidget):
     scrubbed = Signal(int)
+    scrubFinished = Signal(int)
 
     def __init__(self, parent=None):
         QtWidgets.QWidget.__init__(self, parent)
+        self._dragging = False
         self._count = 1
         self._fps = 24.0
         self._frame = 0
@@ -555,12 +557,19 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
     # -- interaction ------------------------------------------------------
     def mousePressEvent(self, event):
         if event.button() == QtCore.Qt.LeftButton:
+            self._dragging = True
             self.scrubbed.emit(self._frame_for(event.pos().x()))
             event.accept()
 
     def mouseMoveEvent(self, event):
-        if event.buttons() & QtCore.Qt.LeftButton:
+        if self._dragging and event.buttons() & QtCore.Qt.LeftButton:
             self.scrubbed.emit(self._frame_for(event.pos().x()))
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        if self._dragging and event.button() == QtCore.Qt.LeftButton:
+            self._dragging = False
+            self.scrubFinished.emit(self._frame_for(event.pos().x()))
             event.accept()
 
     def wheelEvent(self, event):

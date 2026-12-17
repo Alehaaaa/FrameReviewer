@@ -152,6 +152,8 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.frame_item = QtWidgets.QGraphicsPixmapItem()
         self.frame_item.setTransformationMode(QtCore.Qt.SmoothTransformation)
         self.scene().addItem(self.frame_item)
+        self._scrub_preview = None
+        self._scrub_badge = None
 
         self._crop = QtWidgets.QGraphicsRectItem()
         pen = QtGui.QPen(QtGui.QColor(style.CROP))
@@ -274,7 +276,11 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.scene().addItem(self._anchor_line)
         self._anchor_line.hide()
 
-        self._placeholder = self._build_placeholder()
+        self._placeholder = None
+        self._placeholder_requested = False
+        self._placeholder_timer = QtCore.QTimer(self)
+        self._placeholder_timer.setSingleShot(True)
+        self._placeholder_timer.timeout.connect(self._show_requested_placeholder)
 
     # -- empty-state placeholder -----------------------------------------
     def _build_placeholder(self):
@@ -314,14 +320,32 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         button.setIcon(QtGui.QIcon(os.path.join(icons, 'media.png')))
         button.clicked.connect(self.importRequested.emit)
         layout.addWidget(button, 0, QtCore.Qt.AlignCenter)
-        frame.adjustSize()
         return frame
 
     def set_placeholder_visible(self, visible):
-        self._placeholder.setVisible(visible)
+        self._placeholder_requested = bool(visible)
+        if not visible:
+            self._placeholder_timer.stop()
+            if self._placeholder is not None:
+                self._placeholder.hide()
+        elif self._placeholder is None:
+            # Let the viewer show first; scene restore may never need the
+            # welcome card. Building it also triggers Qt's first font layout.
+            self._placeholder_timer.start(45)
+        else:
+            self._show_requested_placeholder()
+
+    def _show_requested_placeholder(self):
+        if not self._placeholder_requested:
+            return
+        if self._placeholder is None:
+            self._placeholder = self._build_placeholder()
         self._position_placeholder()
+        self._placeholder.show()
 
     def _position_placeholder(self):
+        if self._placeholder is None or not self._placeholder_requested:
+            return
         size = self._placeholder.sizeHint()
         self._placeholder.resize(size)
         self._placeholder.move((self.width() - size.width()) // 2,
@@ -466,7 +490,37 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.frame_item.setPixmap(pixmap)
         self._apply_frame_transform()
 
+    def set_scrub_preview(self, pixmap, source_frame):
+        """Show a labelled drag sample above annotations, without editing them."""
+        if pixmap.isNull() or self._native.isEmpty():
+            return
+        if self._scrub_preview is None:
+            self._scrub_preview = QtWidgets.QGraphicsPixmapItem()
+            self._scrub_preview.setTransformationMode(QtCore.Qt.SmoothTransformation)
+            self._scrub_preview.setAcceptedMouseButtons(QtCore.Qt.NoButton)
+            self._scrub_preview.setZValue(1000)
+            self.scene().addItem(self._scrub_preview)
+            self._scrub_badge = QtWidgets.QLabel(self.viewport())
+            self._scrub_badge.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+            self._scrub_badge.setStyleSheet(
+                'background: rgba(15, 17, 20, 200); color: white; padding: 4px 8px;')
+            self._scrub_badge.move(12, 12)
+        self._scrub_preview.setPixmap(pixmap)
+        self._apply_frame_transform(self._scrub_preview)
+        self._scrub_preview.show()
+        self._scrub_badge.setText('Scrub preview · frame {}'.format(source_frame))
+        self._scrub_badge.adjustSize()
+        self._scrub_badge.show()
+        self._scrub_badge.raise_()
+
+    def clear_scrub_preview(self):
+        if self._scrub_preview is not None:
+            self._scrub_preview.hide()
+            self._scrub_preview.setPixmap(QtGui.QPixmap())
+            self._scrub_badge.hide()
+
     def clear(self):
+        self.clear_scrub_preview()
         self.frame_item.setPixmap(QtGui.QPixmap())
         self.set_tracked_quad(None)
         self.set_crop(None)
@@ -531,10 +585,11 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._flip_h, self._flip_v = flip_h, flip_v
         self._apply_frame_transform()
 
-    def _apply_frame_transform(self):
+    def _apply_frame_transform(self, item=None):
         """Map the pixmap onto the native rect, mirrored as needed. The crop
         item stays in native coords, matching ffmpeg's flip-then-crop order."""
-        pixmap = self.frame_item.pixmap()
+        item = self.frame_item if item is None else item
+        pixmap = item.pixmap()
         if pixmap.isNull() or self._native.isEmpty() or not pixmap.width() or not pixmap.height():
             return
         sx = self._native.width() / pixmap.width()
@@ -547,7 +602,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             transform.translate(0, self._native.height())
             transform.scale(1, -1)
         transform.scale(sx, sy)
-        self.frame_item.setTransform(transform)
+        item.setTransform(transform)
 
     # -- crop rectangle (native pixels) -----------------------------------
     def crop(self):
@@ -1922,6 +1977,10 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         QtWidgets.QGraphicsView.keyPressEvent(self, event)
 
     def mousePressEvent(self, event):
+        if self._scrub_preview is not None and self._scrub_preview.isVisible():
+            # Never draw or change crop against a different frame's pixels.
+            event.accept()
+            return
         if self._tablet_active:
             event.accept()
             return

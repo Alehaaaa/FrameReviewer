@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Speed up Maya startup: do not spawn media version checks for a single
+  configured executable, and build the empty-state card only when needed.
+- Timeline drags prefer the latest target in either direction, preserve
+  warmed frames for reverse scrubs and show labelled samples on cold jumps.
+  Release always requests the exact selected frame.
+
 - Look-Ahead now evicts frames outside a direction-aware moving window,
   keeps the sequential movie decoder open, and bounds in-flight frames.
 - Imports probe in the background, use one movie metadata command, and
