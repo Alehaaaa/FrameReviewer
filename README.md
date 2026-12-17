@@ -841,10 +841,21 @@ bar shows only the decoded frames currently in RAM; thumbnails are separate.
 Forward movie playback keeps a single FFmpeg stream open, pausing reads when
 the window is full.
 
-Timeline drags display cached pictures synchronously in either direction.
-On a cold jump, the viewer can show a labelled intermediate scrub sample while
-decoding, then presents the exact requested frame on release. The transient
-sample never changes annotation frame identity or the timeline's RAM indicator.
+Timeline drags show cached pictures synchronously in either direction.
+During idle time, **Playback → Cache → Instant Scrub Previews** builds a
+low-priority, temporary disk index of small independent preview pictures for
+movies. It's bounded to 48 MiB and 6,000 samples per open clip, uses fewer
+samples on long videos, and is discarded on close. It never expands the RAM
+window or changes annotations or export pixels. It presents a labelled sample
+during an uncached drag, refines when you pause the pointer, and always asks
+the original for the exact frame on release. Until the index is ready, the
+normal decoder still handles the drag.
+
+For demanding sources, **Playback → Decode Resolution (Next Open) → Fast**
+reduces the review decode width to 1280 px. Balanced (2048 px) remains the
+default, and Sharp (up to 3840 px) is for inspection. This affects the viewer,
+not the size or quality of exports. Use Real-Time to keep the playback clock
+moving, or Play All Frames when inspecting every frame matters more than speed.
 
 Explicit movie and sequence opens probe off the Maya UI thread. A movie uses
 one ffprobe call for both video and audio metadata. Optional thumbnails and

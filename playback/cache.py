@@ -230,6 +230,7 @@ class FrameCache(QtCore.QObject):
         self._loop = True
         self._closed = False
         self._pending = []
+        self._streaming = False
         self._scrubbing = False
         self._scrub_final = False
         self._scrub_sample = None
@@ -271,11 +272,20 @@ class FrameCache(QtCore.QObject):
 
     def focus(self, frame, direction=1):
         """Tell the cache where the playhead is and which way it moves."""
+        self._streaming = False
+        self._scrubbing = self._scrub_final = False
+        self._seek_timer.stop()
+        self._set_focus(frame, direction)
+
+    def follow(self, frame, direction):
+        """Playback ticks can let a nearby sequential decoder catch up."""
+        self._streaming = True
         self._scrubbing = self._scrub_final = False
         self._seek_timer.stop()
         self._set_focus(frame, direction)
 
     def scrub_focus(self, frame, direction, final=False):
+        self._streaming = False
         # A fresh pointer press should not inherit the previous drag's delay.
         if not self._scrubbing or self._scrub_final:
             self._last_decoder_start = 0.0
@@ -375,7 +385,8 @@ class FrameCache(QtCore.QObject):
                 return  # No endless FFmpeg respawn on a truncated file.
             self._failed_frame = None
         if decoder is not None and not decoder.stopped:
-            reuse_distance = max(8, int(self.fps * .75)) if self._scrubbing else 2
+            reuse_distance = (max(8, int(self.fps * .75)) if self._scrubbing else
+                              max(6, int(self.fps * .35)) if self._streaming else 2)
             if (decoder.position <= first <= decoder.end and
                     (first - decoder.position <= reuse_distance or
                      (self._direction < 0 and not self._scrubbing))):
