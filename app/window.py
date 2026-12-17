@@ -2989,6 +2989,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'timing': player.playback_policy,
             'load_to_first_picture_ms': player.first_picture_ms,
             'scrub_index_samples': player._scrub_index.status()[0] if player._scrub_index else 0,
+            'indexed_preview_ready': bool(player._scrub_index and
+                                          player._scrub_index.is_frame_complete()),
+            'picture': 'indexed reverse preview' if player._reverse_proxy else 'original',
             'cache': None if cache is None else {
                 'mode': cache.mode,
                 'frames': sum(b - a + 1 for a, b in cache.cached_ranges()),
