@@ -1,0 +1,128 @@
+"""Headless viewer navigation through the Qt viewport and window shortcut."""
+import os
+import unittest
+
+from test_media_environment import ROOT  # noqa: F401
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+try:
+    from framereviewer.core.qtcompat import QtCore, QtGui, QtWidgets
+except ImportError:
+    QtCore = QtGui = QtWidgets = None
+
+
+@unittest.skipUnless(QtWidgets, 'PySide is required')
+class ViewerNavigationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        from framereviewer.viewer.surface import PlaybackSurface
+        self.surface = PlaybackSurface()
+        self.surface.resize(600, 450)
+        self.surface.show()
+        self.app.processEvents()
+        self.surface.set_native_size(800, 600)
+
+    def tearDown(self):
+        self.surface.close()
+
+    def wheel(self, angle=0, pixel=0, modifiers=None, phase=None,
+              point=(230, 170)):
+        qt = QtCore.Qt
+        local = QtCore.QPointF(*point)
+        global_pos = QtCore.QPointF(self.surface.viewport().mapToGlobal(
+            local.toPoint()))
+        event = QtGui.QWheelEvent(
+            local, global_pos, QtCore.QPoint(0, pixel),
+            QtCore.QPoint(0, angle), qt.NoButton,
+            qt.NoModifier if modifiers is None else modifiers,
+            qt.NoScrollPhase if phase is None else phase, False)
+        self.app.sendEvent(self.surface.viewport(), event)
+        self.assertTrue(event.isAccepted())
+
+    def test_ctrl_and_cmd_zoom_at_event_position_without_scrub(self):
+        signals = []
+        self.surface.scrubRequested.connect(signals.append)
+        point = QtCore.QPointF(230, 170)
+        for modifier in (QtCore.Qt.ControlModifier, QtCore.Qt.MetaModifier):
+            before = self.surface.mapToScene(point.toPoint())
+            scale = self.surface._view_zoom_scale()
+            self.wheel(120, modifiers=modifier)
+            self.assertGreater(self.surface._view_zoom_scale(), scale)
+            after = self.surface.viewportTransform().map(before)
+            self.assertLessEqual((after - point).manhattanLength(), 2.0)
+        self.assertEqual(signals, [])
+
+    def test_high_resolution_wheel_scrubs_while_zoomed_and_fits_steps(self):
+        self.surface.zoom_by(2)
+        nav = self.surface.viewportTransform()
+        signals = []
+        self.surface.scrubRequested.connect(signals.append)
+        for _ in range(3):
+            self.wheel(30)
+        self.assertEqual(signals, [])
+        self.wheel(30)
+        self.wheel(-240)
+        self.wheel(-120, modifiers=QtCore.Qt.ShiftModifier)
+        for _ in range(4):
+            self.wheel(120, pixel=10)
+        self.assertEqual(signals, [1, -2, -10, 1])
+        self.assertEqual(nav, self.surface.viewportTransform())
+
+    def test_scroll_gestures_do_not_reuse_fractional_motion(self):
+        qt = QtCore.Qt
+        signals = []
+        self.surface.scrubRequested.connect(signals.append)
+        self.wheel(pixel=30, phase=qt.ScrollUpdate)
+        self.wheel(phase=qt.ScrollEnd)
+        self.wheel(phase=qt.ScrollBegin)
+        self.wheel(pixel=15, phase=qt.ScrollUpdate)
+        self.assertEqual(signals, [])
+        self.wheel(pixel=25, phase=qt.ScrollUpdate)
+        self.assertEqual(signals, [1])
+
+    def test_middle_drag_pans_and_fit_recenters(self):
+        qt = QtCore.Qt
+        self.surface.zoom_by(3)
+        viewport = self.surface.viewport()
+        origin = viewport.rect().center()
+        snapshot = self.surface.mapToScene(origin)
+        for kind, at, button, buttons in (
+                (QtCore.QEvent.MouseButtonPress, origin, qt.MiddleButton,
+                 qt.MiddleButton),
+                (QtCore.QEvent.MouseMove, origin + QtCore.QPoint(36, 24),
+                 qt.NoButton, qt.MiddleButton),
+                (QtCore.QEvent.MouseButtonRelease,
+                 origin + QtCore.QPoint(36, 24), qt.MiddleButton, qt.NoButton)):
+            event = QtGui.QMouseEvent(
+                kind, QtCore.QPointF(at), QtCore.QPointF(viewport.mapToGlobal(at)),
+                button, buttons, qt.NoModifier)
+            self.app.sendEvent(viewport, event)
+        self.assertLess(self.surface.mapToScene(origin).x(), snapshot.x())
+        self.assertFalse(self.surface._panning)
+        self.surface.fit_view()
+        self.assertAlmostEqual(self.surface._view_zoom_scale(),
+                               self.surface._fit_scale())
+        difference = self.surface.mapToScene(origin) - QtCore.QPointF(400, 300)
+        self.assertLess(difference.manhattanLength(), 5)
+
+    def test_f_shortcut_fits_inside_reviewer_window(self):
+        from importlib import import_module
+        from framereviewer.app.window import FrameReviewerWindow
+        from framereviewer.core.qtcompat import BINDING
+        qtest = import_module(BINDING + '.QtTest').QTest
+        window = FrameReviewerWindow()
+        try:
+            window.show()
+            window.activateWindow()
+            window.surface.setFocus()
+            self.app.processEvents()
+            window.surface.set_native_size(800, 600)
+            window.surface.zoom_by(3)
+            self.assertTrue(window.surface._is_zoomed())
+            qtest.keyClick(window.surface, QtCore.Qt.Key_F)
+            self.assertFalse(window.surface._is_zoomed())
+        finally:
+            window.close()

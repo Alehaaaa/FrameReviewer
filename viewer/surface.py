@@ -215,6 +215,8 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         self._panning = False
         self._pan_last = QtCore.QPoint()
+        self._wheel_scrub_remainder = 0
+        self._wheel_scrub_mode = None
 
         self._artist_track_handles = []
         self._artist_track_drag = None
@@ -2046,7 +2048,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
     def _is_zoomed(self):
         return self._view_zoom_scale() > self._fit_scale() * 1.001
 
-    def _zoom(self, factor, to_cursor=True):
+    def _zoom(self, factor, to_cursor=True, position=None):
         """Scale the view by ``factor``, clamped to [fit, 40x fit].
 
         The frame never zooms out past a full fit, so the viewer cannot get
@@ -2060,11 +2062,26 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         target = utils.clamp(current * float(factor), fit, fit * 40.0)
         if current <= 0 or abs(target - current) < 1e-6:
             return
-        anchor = (QtWidgets.QGraphicsView.AnchorUnderMouse if to_cursor
-                  else QtWidgets.QGraphicsView.AnchorViewCenter)
+        if target == fit:
+            self._fit()
+            return
+        # The wheel event supplies its real viewport position. Relying on
+        # AnchorUnderMouse would use Qt's last mouse-move position instead.
+        native = None
+        if to_cursor and position is not None:
+            inverse, ok = self.viewportTransform().inverted()
+            if ok:
+                native = inverse.map(QtCore.QPointF(position))
+        anchor = (QtWidgets.QGraphicsView.AnchorUnderMouse
+                  if to_cursor and position is None else
+                  QtWidgets.QGraphicsView.AnchorViewCenter)
         self.setTransformationAnchor(anchor)
         self.scale(target / current, target / current)
         self.setTransformationAnchor(QtWidgets.QGraphicsView.AnchorViewCenter)
+        if native is not None:
+            point = self.viewportTransform().map(native)
+            self._pan_by(round(position.x() - point.x()),
+                         round(position.y() - point.y()))
         self._rebuild_drawing_items()
         if self._eraser_cursor.isVisible():
             self._update_eraser_cursor(self._eraser_cursor.rect().center())
@@ -2363,22 +2380,39 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         return False
 
     def wheelEvent(self, event):
-        # Ctrl + wheel (mouse or trackpad): zoom toward the cursor.
-        if event.modifiers() & QtCore.Qt.ControlModifier:
-            delta = event.angleDelta().y() or event.pixelDelta().y()
+        modifiers = event.modifiers()
+        pixel = event.pixelDelta().y()
+        angle = event.angleDelta().y()
+        # Qt maps macOS Command to ControlModifier and physical Control to
+        # MetaModifier; accept both so either documented modifier works.
+        zoom_modifier = (QtCore.Qt.ControlModifier | QtCore.Qt.MetaModifier)
+        if modifiers & zoom_modifier:
+            self._wheel_scrub_remainder = 0
+            self._wheel_scrub_mode = None
+            delta = pixel * 3 if pixel else angle
             if delta:
-                self._zoom(1.0015 ** delta, to_cursor=True)
+                position = (event.position() if hasattr(event, 'position')
+                            else event.posF())
+                self._zoom(1.0015 ** delta, position=position)
             event.accept()
             return
-        # Trackpad two-finger drag while zoomed in: pan the frame.
-        pixel = event.pixelDelta()
-        if self._is_zoomed() and not pixel.isNull():
-            self._pan_by(pixel.x(), pixel.y())
-            event.accept()
-            return
-        # Otherwise the wheel scrubs the clip, exactly as before.
-        delta = event.angleDelta().y()
+        phase = event.phase()
+        if phase in (QtCore.Qt.ScrollBegin, QtCore.Qt.ScrollEnd):
+            self._wheel_scrub_remainder = 0
+            self._wheel_scrub_mode = None
+        # Use a single delta stream; trackpads can report both. Carry fractions
+        # instead of seeking a frame for every high-resolution wheel event.
+        delta, units = (pixel, 40) if pixel else (angle, 120)
         if delta:
-            step = 10 if event.modifiers() & QtCore.Qt.ShiftModifier else 1
-            self.scrubRequested.emit(step if delta > 0 else -step)
+            step = 10 if modifiers & QtCore.Qt.ShiftModifier else 1
+            mode = (units, step)
+            if self._wheel_scrub_mode != mode:
+                self._wheel_scrub_remainder = 0
+                self._wheel_scrub_mode = mode
+            total = self._wheel_scrub_remainder + delta
+            ticks = abs(total) // units
+            ticks = ticks if total >= 0 else -ticks
+            self._wheel_scrub_remainder = total - ticks * units
+            if ticks:
+                self.scrubRequested.emit(ticks * step)
         event.accept()
