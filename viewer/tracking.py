@@ -161,6 +161,21 @@ def _smooth_quad(previous, current):
     return filtered
 
 
+
+def _feature_snapshot(points, width, height):
+    """Copy genuine image observations for the preview, not for motion fitting."""
+    if points is None:
+        return None
+    samples = np.asarray(points, dtype=np.float32).reshape((-1, 2))
+    good = (np.isfinite(samples).all(axis=1)
+            & (samples[:, 0] >= 0) & (samples[:, 0] < width)
+            & (samples[:, 1] >= 0) & (samples[:, 1] < height))
+    snapshot = samples[np.flatnonzero(good)[:120]]  # Match the detector's per-frame display budget.
+    if not len(snapshot):
+        return None
+    snapshot.setflags(write=False)
+    return snapshot
+
 class TrackingJob(QtCore.QThread):
     progress = Signal(int)
     # Centres are kept for existing consumers; quads encode perspective.
@@ -213,6 +228,7 @@ class TrackingJob(QtCore.QThread):
         self.frame_size = tuple(map(int, frame_size)) if frame_size else None
         self._proc = None
         self.quality_by_frame = {}
+        self.feature_points_by_frame = {}
         if self.mode not in (1, 2, 3, 4):
             raise ValueError('Unsupported tracking mode')
 
@@ -370,6 +386,7 @@ class TrackingJob(QtCore.QThread):
 
     def run(self):
         self.quality_by_frame = {}
+        self.feature_points_by_frame = {}
         try:
             self.validate_range()
             if not HAVE_CV2:
@@ -384,7 +401,7 @@ class TrackingJob(QtCore.QThread):
             smoothed = None
             previous = None
             points = None
-            centers, quads, quality = {}, {}, {}
+            centers, quads, quality, observations = {}, {}, {}, {}
             span = self.end_frame - self.start_frame + 1
             if span <= 0:
                 raise ValueError('Invalid tracking range.')
@@ -444,6 +461,11 @@ class TrackingJob(QtCore.QThread):
                             # Keep only model-consistent motion into the next
                             # frame; outliers must not poison subsequent LK.
                             points = after[mask].reshape((-1, 1, 2)).astype(np.float32)
+                            # Capture this frame's accepted observations. Fresh
+                            # seeds added below did not contribute to this fit.
+                            measured = _feature_snapshot(points, width, height)
+                            if measured is not None:
+                                observations[index] = (False, measured)
                         else:
                             status_name = ('lost_insufficient_inliers' if not adequate
                                            else 'lost_implausible_motion')
@@ -475,12 +497,16 @@ class TrackingJob(QtCore.QThread):
                 quality[index]['seeded_count'] = (0 if points is None else int(len(points)))
                 if previous is None:
                     quality[index]['feature_count'] = quality[index]['seeded_count']
+                    detected = _feature_snapshot(points, width, height)
+                    if detected is not None:
+                        observations[index] = (True, detected)
                 previous = gray
                 if index % 5 == 0 or index == self.end_frame:
                     self.progress.emit(int(100 * (index - self.start_frame + 1) / span))
             if self.isInterruptionRequested():
                 return
             self.quality_by_frame = quality
+            self.feature_points_by_frame = observations
             self.quality_ready.emit(dict(quality))
             self.result.emit(centers, (w, h), quads)
         except Exception as exc:
