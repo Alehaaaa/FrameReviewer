@@ -1205,7 +1205,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'moves with it.')
         tracker.addWidget(self.reference_point_cb)
         self.show_track_points_cb = QtWidgets.QCheckBox('Show Tracking Points')
-        self.show_track_points_cb.setChecked(True)
+        self.show_track_points_cb.setChecked(
+            self.settings.get_bool('tracking/show_points', True))
         self.show_track_points_cb.setToolTip(
             'Preview only. Green: accepted optical-flow points. Amber: detected reference points. '
             'Lost or manually corrected frames have no measured points.')
@@ -1600,6 +1601,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.correct_track_btn.clicked.connect(self._correct_current_track_frame)
             self.stabilize_view_cb.toggled.connect(self._set_stabilization_preview)
             self.show_track_points_cb.toggled.connect(self._update_tracking_feature_points)
+            self.show_track_points_cb.toggled.connect(
+                lambda checked: self.settings.set('tracking/show_points', bool(checked)))
             self.reference_point_cb.toggled.connect(self._set_reference_point_enabled)
             self.surface.anchorChanged.connect(self._on_anchor_moved)
 

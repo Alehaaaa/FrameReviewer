@@ -373,15 +373,26 @@ class TrackingJob(QtCore.QThread):
     def _features(gray, region, retained=None):
         """Find corners within the moving crop, avoiding existing LK points."""
         height, width = gray.shape[:2]
-        mask = np.zeros((height, width), dtype=np.uint8)
         vertices = np.round(region).astype(np.int32)
-        cv2.fillConvexPoly(mask, vertices, 255)
+        # Work only on the feature patch. A small apron preserves the corner
+        # detector's neighbourhood around the original polygon boundary.
+        padding = 8
+        x, y, w, h = cv2.boundingRect(vertices)
+        x0, y0 = max(0, x - padding), max(0, y - padding)
+        x1, y1 = min(width, x + w + padding), min(height, y + h + padding)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        offset = np.array((x0, y0), dtype=np.int32)
+        mask = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, vertices - offset, 255)
         if retained is not None:
             for p in retained.reshape((-1, 2)):
-                cv2.circle(mask, tuple(np.round(p).astype(int)), 7, 0, -1)
+                cv2.circle(mask, tuple(np.round(p).astype(int) - offset), 7, 0, -1)
         points = cv2.goodFeaturesToTrack(
-            gray, maxCorners=120, qualityLevel=.012, minDistance=6,
+            gray[y0:y1, x0:x1], maxCorners=120, qualityLevel=.012, minDistance=6,
             mask=mask, blockSize=5)
+        if points is not None:
+            points += offset
         return points
 
     def run(self):
@@ -410,11 +421,10 @@ class TrackingJob(QtCore.QThread):
                     return
                 if image is None:
                     raise RuntimeError('Could not decode frame {}'.format(index))
-                if self.flip_h:
-                    image = cv2.flip(image, 1)
-                if self.flip_v:
-                    image = cv2.flip(image, 0)
                 gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                if self.flip_h or self.flip_v:
+                    flip = -1 if self.flip_h and self.flip_v else (1 if self.flip_h else 0)
+                    gray = cv2.flip(gray, flip)
                 height, width = gray.shape[:2]
                 feature_count = 0 if points is None else len(points)
                 tracked_count = inlier_count = 0
