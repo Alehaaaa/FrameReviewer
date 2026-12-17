@@ -11,8 +11,7 @@ from __future__ import absolute_import
 
 import time
 
-from ..core.qtcompat import (QtCore, QtGui, Signal, HAVE_MULTIMEDIA,
-                             QMediaPlayer, QMediaContent, QAudioOutput)
+from ..core.qtcompat import QtCore, QtGui, Signal, multimedia
 from ..core import utils
 from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES, CACHE_OFF
 from .scrub_index import ScrubIndex
@@ -21,6 +20,8 @@ REALTIME = 'realtime'
 PLAY_ALL = 'play_all'
 ONCE, LOOP, PING_PONG = 'once', 'loop', 'ping_pong'
 AUDIO_DRIFT_SECONDS = 0.08
+# Optional override used by headless runners; the real probe is deferred.
+HAVE_MULTIMEDIA = None
 
 
 class CacheSettings(object):
@@ -91,6 +92,11 @@ class Player(QtCore.QObject):
         self._preroll = None
         self._audio = None
         self._audio_output = None
+        self._audio_path = None
+        self._audio_timer = QtCore.QTimer(self)
+        self._audio_timer.setSingleShot(True)
+        self._audio_timer.setInterval(180)
+        self._audio_timer.timeout.connect(self._ensure_audio)
         self._timer = QtCore.QTimer(self)
         self._timer.setTimerType(QtCore.Qt.PreciseTimer)
         self._timer.setInterval(4)
@@ -125,10 +131,9 @@ class Player(QtCore.QObject):
             mode=self.cache_policy.cache_mode,
             missing_policy=getattr(info, 'missing_policy', 'black'), parent=self)
         self._attach_cache()
+        if movie and info.has_audio and HAVE_MULTIMEDIA is not False:
+            self._audio_path = info.path
         self.seek(0)
-        # Start the picture decoder before opening the optional audio stream.
-        if movie and info.has_audio and HAVE_MULTIMEDIA:
-            self._build_audio(info.path)
         self.loaded.emit()
 
     def load_frames_source(self, source, fps, frame_count, width, height, info=None):
@@ -164,15 +169,25 @@ class Player(QtCore.QObject):
         self.pause()
         self.errorText.emit(message)
 
+    def _ensure_audio(self):
+        self._audio_timer.stop()
+        path, self._audio_path = self._audio_path, None
+        if path is not None:
+            self._build_audio(path)
+
     def _build_audio(self, path):
         try:
-            self._audio = QMediaPlayer(self)
-            if QAudioOutput is not None:
-                self._audio_output = QAudioOutput(self)
+            api = multimedia()
+            if not api['HAVE_MULTIMEDIA']:
+                self.errorText.emit('QtMultimedia unavailable; picture playback still works.')
+                return
+            self._audio = api['QMediaPlayer'](self)
+            if api['QAudioOutput'] is not None:
+                self._audio_output = api['QAudioOutput'](self)
                 self._audio.setAudioOutput(self._audio_output)
                 self._audio.setSource(QtCore.QUrl.fromLocalFile(path))
             else:
-                self._audio.setMedia(QMediaContent(QtCore.QUrl.fromLocalFile(path)))
+                self._audio.setMedia(api['QMediaContent'](QtCore.QUrl.fromLocalFile(path)))
             self._apply_volume()
         except Exception as exc:  # audio is optional; video still plays
             self._audio = None
@@ -183,6 +198,7 @@ class Player(QtCore.QObject):
         if self.cache is None or self.playing:
             return
         self._clear_scrub_preview()
+        self._ensure_audio()
         self.direction = -1 if self.speed < 0 else 1
         if self.direction > 0 and self.current_frame >= self.out_frame:
             self.seek(self.in_frame)
@@ -433,6 +449,8 @@ class Player(QtCore.QObject):
                 self.first_picture_ms = round((time.perf_counter() - self._opened_at) * 1000)
                 if self._scrub_index is not None:
                     self._scrub_index_timer.start()
+                if self._audio_path is not None:
+                    self._audio_timer.start()
             self.framePresented.emit(frame)
         return True
 
@@ -483,8 +501,9 @@ class Player(QtCore.QObject):
     def _audio_playing(self):
         state = (self._audio.playbackState() if hasattr(self._audio, 'playbackState')
                  else self._audio.state())
-        return state == QMediaPlayer.PlayingState if hasattr(QMediaPlayer, 'PlayingState') \
-            else state == QMediaPlayer.PlaybackState.PlayingState
+        kind = type(self._audio)
+        return state == kind.PlayingState if hasattr(kind, 'PlayingState') \
+            else state == kind.PlaybackState.PlayingState
 
     def _sync_audio(self, force=False):
         audio = self._audio
@@ -511,6 +530,8 @@ class Player(QtCore.QObject):
             self.playingChanged.emit(value)
 
     def stop_all(self, wait=True):
+        self._audio_timer.stop()
+        self._audio_path = None
         self._clear_scrub_preview()
         self._scrub_index_timer.stop()
         if self._scrub_index is not None:

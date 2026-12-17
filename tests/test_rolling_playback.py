@@ -292,6 +292,21 @@ class RealPlaybackTests(unittest.TestCase):
         color = surface.image.pixelColor(0, 0)
         self.assertEqual((color.red(), color.green()), (134, 1))
 
+    def test_open_does_not_initialize_audio_before_picture(self):
+        from framereviewer.playback.player import Player
+        from unittest.mock import Mock, patch
+        player = Player(FFMPEG, Mock())
+        self.addCleanup(player.shutdown)
+        with patch.object(player, '_build_audio') as audio:
+            player.load(self.info)
+            audio.assert_not_called()
+            self.until(lambda: player.first_picture_ms is not None)
+            self.assertTrue(player._audio_timer.isActive())
+            audio.assert_not_called()
+            player.play()
+            audio.assert_called_once_with(self.info.path)
+            self.assertFalse(player._audio_timer.isActive())
+
     def test_play_all_advances_with_cache_off(self):
         from framereviewer.playback.player import CacheSettings, Player, PLAY_ALL
         from framereviewer.playback import player as player_module

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Speed up the Maya shelf command by loading OpenCV, Flow and export only
+  when their tools are opened, and initializing Qt audio after picture.
+- Paint the viewer before restoring saved scene media. Resolve and probe the
+  saved path in the background without adding it to Open Recent.
+
 - Build a capped, temporary, frame-addressed movie preview index during idle
   time. Fast uncached drags display labelled samples without starting a full
   decode for every mouse move; release always resolves the exact source frame.

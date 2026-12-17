@@ -21,18 +21,13 @@ try:
     import cv2
     import numpy as np
     HAVE_CV2 = True
-except ImportError:
+except (ImportError, OSError):
     cv2 = None
     np = None
     HAVE_CV2 = False
 
 
-MODES = (
-    (1, '1 Point · Position'),
-    (2, '2 Points · Rotation / Scale'),
-    (3, '3 Points · Affine'),
-    (4, 'Perspective · 4+ Features'),
-)
+from .tracking_options import TRACKING_MODES as MODES
 
 
 def _crop_corners(crop):

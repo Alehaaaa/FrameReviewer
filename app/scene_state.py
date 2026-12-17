@@ -124,7 +124,7 @@ def capture(window):
     return state
 
 
-def apply_state(window, state):
+def apply_state(window, state, *, launch=False):
     """Restore a snapshot onto the window. Tolerant of partial/old payloads."""
     if not isinstance(state, dict) or getattr(window, '_closed', False):
         return
@@ -134,12 +134,21 @@ def apply_state(window, state):
     path = state.get('source_path')
     controller = getattr(window, 'session_controller', None)
     if controller is not None and controller.current is not None:
-        path = controller.resolved_path(controller.current) or path
+        if launch:
+            # Keep even path mapping/stat calls off the first UI turn. The
+            # background resolver will map the authored representation path.
+            rep = controller.current.active_representation()
+            path = rep.path if rep is not None else path
+        else:
+            path = controller.resolved_path(controller.current) or path
     if not path:
         return
     # Suppress eager fileInfo writes while we load media and move the playhead,
     # so a half-restored state never overwrites the scene's stored state.
     window._restoring_scene_state = True
+    if launch and getattr(window, 'info', None) is None:
+        window._queue_launch_media(path, lambda: _apply_view_state(window, state))
+        return
     if not os.path.exists(path):
         try:
             window.status_lbl.setText(
@@ -163,6 +172,10 @@ def apply_state(window, state):
             return
         finally:
             window._scene_restore_loading = False
+    _apply_view_state(window, state)
+
+
+def _apply_view_state(window, state):
     if getattr(window, 'info', None) is None:
         window._restoring_scene_state = False
         return

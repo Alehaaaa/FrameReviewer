@@ -19,25 +19,20 @@ import glob
 import sys
 
 from ..core.qtcompat import (QtCore, QtGui, QtWidgets, QAction, QActionGroup, QShortcut,
-                       HAVE_MULTIMEDIA, HAVE_MAYA_DOCKING,
+                       HAVE_MAYA_DOCKING,
                        MayaQWidgetDockableMixin, maya_main_window,
                        add_to_current_maya_layout, cmds)
 from .. import style
 from ..core import utils
-from ..core.support_report import report_json
 from ..media import ffmpeg as ffmpegtools
 from ..media.background import LatestMediaWork
-from ..viewer import tracking
 from ..viewer.surface import PlaybackSurface
 from ..viewer.timeline import MarkedTimelineSlider
 from ..playback.player import Player, CacheSettings, display_files
 from ..playback.composite import CompositeCache
 from ..playback.waveform import WaveformJob
 from ..playback.thumbnails import ThumbnailStripJob
-from ..viewer.tracking import TrackingJob
-from ..exporting import ExportOptionsDialog, ExportJob
-from ..exporting.spec import build_specs
-from ..integrations.shotgrid.widgets import ShotGridPanel
+from ..viewer.tracking_options import TRACKING_MODES, tracking_installed
 from .settings import Settings
 from ..core.undo import UndoStack
 from . import scene_state
@@ -57,6 +52,17 @@ from ..widgets.sidebar_style import sidebar_stylesheet
 THUMB_LANE_H = 36
 SPEEDS = (0.25, 0.5, 1.0, 1.5, 2.0)
 ICON_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), 'icons')
+
+
+def _probe_open_request(binary, path, options):
+    """Probe an already-resolved user open or resolve a startup source."""
+    if isinstance(options, SourceResolver):
+        item = options.resolve(path)
+        if item.kind not in ('media', 'sequence') or not item.exists:
+            raise OSError('Saved media unavailable: {}'.format(path))
+        path, options = item.local_path, item.sequence_pattern
+    return ffmpegtools.probe(binary, QtGui.QImageReader, path,
+                             sequence_pattern=options)
 
 
 class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
@@ -88,9 +94,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._navigation_generation = 0
         self._media_open_generation = 0
         probe_binary = self.ffprobe
+        self._launch_state = None
+        self._launch_media = None
         self._open_probe = LatestMediaWork(
-            lambda path, pattern: ffmpegtools.probe(probe_binary, QtGui.QImageReader,
-                                                     path, sequence_pattern=pattern))
+            lambda path, options: _probe_open_request(probe_binary, path, options))
         self._open_probe_timer = QtCore.QTimer(self)
         self._open_probe_timer.setInterval(12)
         self._open_probe_timer.timeout.connect(self._finish_media_probe)
@@ -124,6 +131,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.tracking_offset = QtCore.QPointF(0.0, 0.0)
         self._applying_tracked = False
         self._tracking_job = None
+        self._tracking_available = tracking_installed()
 
         # lane generation state
         self._waveform_ready = False
@@ -279,7 +287,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         settings.set('ui/organized_layout_v2', True)
         self.act_crop.setChecked(settings.get_bool('view/crop_overlay', True))
         self.reference_point_cb.setChecked(
-            tracking.HAVE_CV2 and settings.get_bool('tracking/reference_point', False))
+            self._tracking_available and settings.get_bool('tracking/reference_point', False))
         composition_mode = settings.get_str(
             'view/composition',
             'safe' if settings.get_bool('view/safe_areas', False) else 'off')
@@ -1012,18 +1020,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             popup_mode = QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup
         self.draw_color_btn.setPopupMode(popup_mode)
         self.draw_color_menu = QtWidgets.QMenu(self.draw_color_btn)
-        self.draw_color_picker = QtWidgets.QColorDialog(
-            QtGui.QColor(style.DRAW_DEFAULT), self.draw_color_menu)
-        no_buttons = getattr(QtWidgets.QColorDialog, 'NoButtons', None)
-        non_native = getattr(QtWidgets.QColorDialog, 'DontUseNativeDialog', None)
-        if hasattr(QtWidgets.QColorDialog, 'ColorDialogOption'):
-            options = QtWidgets.QColorDialog.ColorDialogOption
-            no_buttons = no_buttons or options.NoButtons
-            non_native = non_native or options.DontUseNativeDialog
-        self.draw_color_picker.setOptions(no_buttons | non_native)
-        color_widget_action = QtWidgets.QWidgetAction(self.draw_color_menu)
-        color_widget_action.setDefaultWidget(self.draw_color_picker)
-        self.draw_color_menu.addAction(color_widget_action)
+        self.draw_color_picker = None
+        self._draw_color = QtGui.QColor(style.DRAW_DEFAULT)
+        self.draw_color_menu.aboutToShow.connect(self._ensure_draw_color_picker)
         self.draw_color_btn.setMenu(self.draw_color_menu)
         color_row.addWidget(self.draw_color_btn)
         self.draw_swatches = []
@@ -1168,7 +1167,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         track_page = page('track')
         tracker = section(track_page, 'Crop Tracking')
         self.tracking_mode = QtWidgets.QComboBox()
-        for value, description in tracking.MODES:
+        for value, description in TRACKING_MODES:
             self.tracking_mode.addItem(description, value)
         self.tracking_mode.setToolTip(
             'The number of transform constraints. Perspective fits 4 or more '
@@ -1208,8 +1207,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'Crop tracking requires OpenCV (cv2) and NumPy in Maya Python. '
             'Install those modules to enable optical-flow tracking.')
         tracker.addWidget(self.tracking_unavailable_hint)
-        self.tracking_unavailable_hint.setVisible(not tracking.HAVE_CV2)
-        if not tracking.HAVE_CV2:
+        self.tracking_unavailable_hint.setVisible(not self._tracking_available)
+        if not self._tracking_available:
             self.track_btn.setEnabled(False)
             self.clear_track_btn.setEnabled(False)
             self.tracking_mode.setEnabled(False)
@@ -1294,11 +1293,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         sg_scroll = QtWidgets.QScrollArea()
         sg_scroll.setWidgetResizable(True)
         sg_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
-        self.shotgrid_panel = ShotGridPanel(
-            load_path=self._load_path, settings=self.settings, parent=self,
-            queue_playlist=self._queue_playlist_paths,
-            link_version=self._link_shotgrid_version)
-        sg_scroll.setWidget(self.shotgrid_panel)
+        self.shotgrid_panel = None
+        # Always remove the legacy plaintext fields, even if Flow is never
+        # opened. Only the optional browser and its SDK wait until selected.
+        self.settings.remove('shotgrid/api_key')
+        self.settings.remove('shotgrid/remember')
         self.tool_stack.addWidget(sg_scroll)
         self._tool_pages['shotgrid'] = sg_scroll
 
@@ -1600,7 +1599,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.crop_overlay_check.toggled.connect(self.act_crop.setChecked)
         self.act_crop.toggled.connect(self.crop_overlay_check.setChecked)
 
-        self.draw_color_picker.currentColorChanged.connect(self._set_drawing_color)
         for mode, button in (
                 ('select', self.select_mode_btn),
                 ('brush', self.brush_mode_btn),
@@ -2023,6 +2021,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """
         if self._closed or (self._export_job is not None and self._export_job.isRunning()):
             return
+        if self._launch_media is not None:
+            self._launch_media = None
+            scene_state.invalidate_pending_restore(self)
         self._media_open_generation += 1
         try:
             resolved = self.source_resolver.resolve(path)
@@ -2058,6 +2059,14 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         self._load(info)
 
+    def _queue_launch_media(self, path, ready):
+        self._media_open_generation += 1
+        token = self._media_open_generation
+        self._launch_media = (token, self._scene_restore_generation, ready)
+        self.status_lbl.setText('Restoring media…')
+        self._open_probe.submit(token, path, self.source_resolver)
+        self._open_probe_timer.start()
+
     def _finish_media_probe(self):
         result, running = self._open_probe.poll()
         if not running:
@@ -2065,6 +2074,26 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if result is None:
             return
         token, info, error = result
+        launch = self._launch_media
+        if launch is not None and launch[0] == token:
+            self._launch_media = None
+            if (self._closed or token != self._media_open_generation or
+                    launch[1] != self._scene_restore_generation):
+                return
+            if error is not None:
+                self._restoring_scene_state = False
+                self.status_lbl.setText(html.escape(error))
+                return
+            self._scene_restore_loading = True
+            try:
+                self._load(info)
+                launch[2]()
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._restoring_scene_state = False
+                self.status_lbl.setText('Could not restore saved review: ' + html.escape(str(exc)))
+            finally:
+                self._scene_restore_loading = False
+            return
         if self._closed or token != self._media_open_generation:
             return
         if self._export_job is not None and self._export_job.isRunning():
@@ -2604,10 +2633,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 info.frame_count - 1, info.frame_count))
 
         self._set_enabled(True)
-        if not HAVE_MULTIMEDIA and not info.is_sequence:
-            self.status_lbl.setText('QtMultimedia unavailable. Using stable frame stepping.')
-        else:
-            self.status_lbl.setText('Ready. Choose a workflow from the left toolbar.')
+        self.status_lbl.setText('Ready. Choose a workflow from the left toolbar.')
         # Thumbnails and waveform use separate decoders; let the first
         # picture reach the viewer before starting those optional jobs.
 
@@ -2789,17 +2815,27 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # actually saved. No reason to mark the Maya scene dirty every 2 min.
 
     def _restore_scene_state_on_launch(self):
-        """On open, reload whatever media this scene stored."""
-        if cmds is None:
+        """Read Maya's small snapshot now, resume it after the first paint."""
+        if cmds is not None:
+            state = scene_state.load_scene_state()
+            if state is not None:
+                self._launch_state = (self._scene_restore_generation,
+                                      self._media_open_generation, state)
+
+    def paintEvent(self, event):
+        super(FrameReviewerWindow, self).paintEvent(event)
+        pending = getattr(self, '_launch_state', None)
+        if pending is None:
             return
-        state = scene_state.load_scene_state()
-        if state is None:
-            return
-        generation = self._scene_restore_generation
-        QtCore.QTimer.singleShot(
-            0, lambda: scene_state.apply_state(self, state)
-            if not self._closed and self._scene_restore_generation == generation
-            else None)
+        self._launch_state = None
+        generation, media_generation, state = pending
+
+        def restore():
+            if (not self._closed and generation == self._scene_restore_generation
+                    and media_generation == self._media_open_generation):
+                scene_state.apply_state(self, state, launch=True)
+
+        QtCore.QTimer.singleShot(0, restore)
 
     def _set_enabled(self, on):
         widgets = [self.timeline, self.in_spin, self.out_spin, self.first_btn, self.prev_btn,
@@ -2834,7 +2870,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             widgets += [self.track_btn, self.clear_track_btn]
         for widget in widgets:
             widget.setEnabled(on)
-        if not tracking.HAVE_CV2:
+        if not self._tracking_available:
             self.track_btn.setEnabled(False)
             self.clear_track_btn.setEnabled(False)
             self.tracking_mode.setEnabled(False)
@@ -2879,6 +2915,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.player.play()
 
     def _support_report(self):
+        from ..core.support_report import report_json
         host = {'qt': QtCore.qVersion()}
         if cmds is not None:
             try:
@@ -3315,6 +3352,15 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         page = self._tool_pages.get(name)
         if page is None:
             return
+        if name == 'shotgrid' and self.shotgrid_panel is None:
+            from ..integrations.shotgrid.widgets import ShotGridPanel
+            self.shotgrid_panel = ShotGridPanel(
+                load_path=self._load_path, settings=self.settings, parent=page,
+                queue_playlist=self._queue_playlist_paths,
+                link_version=self._link_shotgrid_version)
+            page.setWidget(self.shotgrid_panel)
+        elif name == 'track':
+            self._verify_tracking()
         self.tool_stack.setCurrentWidget(page)
         titles = {
             'media': ('Media', 'Source information & navigation', 'V'),
@@ -3354,15 +3400,36 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _toggle_statusbar(self, visible):
         self.status_bar.setVisible(visible)
 
+    def _ensure_draw_color_picker(self):
+        if self.draw_color_picker is not None:
+            return
+        self.draw_color_picker = QtWidgets.QColorDialog(
+            self._draw_color, self.draw_color_menu)
+        no_buttons = getattr(QtWidgets.QColorDialog, 'NoButtons', None)
+        non_native = getattr(QtWidgets.QColorDialog, 'DontUseNativeDialog', None)
+        if hasattr(QtWidgets.QColorDialog, 'ColorDialogOption'):
+            options = QtWidgets.QColorDialog.ColorDialogOption
+            no_buttons = no_buttons or options.NoButtons
+            non_native = non_native or options.DontUseNativeDialog
+        self.draw_color_picker.setOptions(no_buttons | non_native)
+        # Switching the native dialog off creates a new editor. Seed its
+        # value afterward from the already-restored brush preference.
+        self.draw_color_picker.setCurrentColor(self._draw_color)
+        color_widget_action = QtWidgets.QWidgetAction(self.draw_color_menu)
+        color_widget_action.setDefaultWidget(self.draw_color_picker)
+        self.draw_color_menu.addAction(color_widget_action)
+        self.draw_color_picker.currentColorChanged.connect(self._set_drawing_color)
+
     def _set_drawing_color(self, color):
         color = QtGui.QColor(color)
         if not color.isValid():
             return
+        self._draw_color = color
         self.surface.set_drawing_style(color=color)
         self.draw_color_btn.setStyleSheet(
             'QToolButton { background:%s; border:1px solid %s; '
             'border-radius:3px; }' % (color.name(), style.SWATCH_BORDER))
-        if self.draw_color_picker.currentColor() != color:
+        if self.draw_color_picker is not None and self.draw_color_picker.currentColor() != color:
             self.draw_color_picker.blockSignals(True)
             self.draw_color_picker.setCurrentColor(color)
             self.draw_color_picker.blockSignals(False)
@@ -3957,8 +4024,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # previous coordinate system (and could overwrite an edited crop).
         if (changed_h or changed_v) and self._tracking_job is not None:
             self._cancel_tracking_job()
-            self.track_btn.setEnabled(self.info is not None and tracking.HAVE_CV2)
-            self.tracking_mode.setEnabled(tracking.HAVE_CV2)
+            self.track_btn.setEnabled(self.info is not None and self._tracking_available)
+            self.tracking_mode.setEnabled(self._tracking_available)
             self.tracking_lbl.setText('Tracking cancelled after flip')
         self._applying_tracked = True
         try:
@@ -4184,8 +4251,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if update:
             self._cancel_tracking_job()
             if not self._closed:
-                self.track_btn.setEnabled(self.info is not None and tracking.HAVE_CV2)
-                self.tracking_mode.setEnabled(tracking.HAVE_CV2)
+                self.track_btn.setEnabled(self.info is not None and self._tracking_available)
+                self.tracking_mode.setEnabled(self._tracking_available)
         self.tracking_enabled = False
         self.tracked_centers = {}
         self.tracked_quads = {}
@@ -4377,10 +4444,26 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self._applying_tracked = False
         self._update_tracking_overlay()
 
+    def _verify_tracking(self):
+        if not self._tracking_available:
+            return False
+        from ..viewer import tracking
+        if tracking.HAVE_CV2:
+            return True
+        self._tracking_available = False
+        self.tracking_unavailable_hint.show()
+        self.track_btn.setEnabled(False)
+        self.clear_track_btn.setEnabled(False)
+        self.tracking_mode.setEnabled(False)
+        self.reference_point_cb.setEnabled(False)
+        self.tracking_lbl.setText('Tracking unavailable')
+        return False
+
     def _track_forward(self):
         crop = self.surface.crop()
-        if crop is None or self.info is None:
+        if crop is None or self.info is None or not self._verify_tracking():
             return
+        from ..viewer.tracking import TrackingJob
         start, end = self.player.current_frame, self.player.out_frame
         if end <= start:
             return
@@ -4469,8 +4552,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._tracking_job = None
         self._task_end('track')
         if not self._closed:
-            self.track_btn.setEnabled(self.info is not None and tracking.HAVE_CV2)
-            self.tracking_mode.setEnabled(tracking.HAVE_CV2)
+            self.track_btn.setEnabled(self.info is not None and self._tracking_available)
+            self.tracking_mode.setEnabled(self._tracking_available)
 
     def _on_tracking_quality(self, job, values):
         if self._tracking_job is not job or self._closed:
@@ -4623,6 +4706,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         # H.264 (yuv420p) needs even dimensions.
         out_w = max(2, out_w - out_w % 2)
         out_h = max(2, out_h - out_h % 2)
+        from ..exporting import ExportOptionsDialog
+        from ..exporting.spec import build_specs
         dialog = ExportOptionsDialog(self, self.info.path, os.path.dirname(self.info.path))
         result = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
         if result != QtWidgets.QDialog.Accepted:
@@ -4674,6 +4759,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             renderer, files = self.player.cache.render, []
         self._direct_export_error = None
         try:
+            from ..exporting import ExportJob
             job = ExportJob(self.ffmpeg, self.info.path, files,
                             self.info.width, self.info.height, spec.to_context(),
                             frame_renderer=renderer,
