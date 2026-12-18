@@ -1121,6 +1121,15 @@ class Player(QtCore.QObject):
         self._presented = None
         return True
 
+    def unload(self):
+        """Release media while preserving playback preferences for the next load."""
+        self.stop_all()
+        self.info = None
+        self.fps = 24.0
+        self.frame_count = 1
+        self.current_frame = self.in_frame = self.out_frame = 0
+        self._opened_at = self.first_picture_ms = None
+
     def shutdown(self):
         return self.stop_all()
 

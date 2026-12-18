@@ -606,7 +606,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         action(file_menu, 'Save Session', self._save_session, shortcut='Ctrl+S')
         action(file_menu, 'Save Session As…', self._save_session_as,
                shortcut='Ctrl+Shift+S')
-        action(file_menu, 'Recover Session…', self._choose_recovery)
+        action(file_menu, 'Close Session', self._close_session)
         file_menu.addSeparator()
         notes_menu = file_menu.addMenu('Notes Files')
         action(notes_menu, 'Import Notes…', self._import_notes)
@@ -1753,8 +1753,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         controller = self.session_controller
         if controller.path:
             return controller.path + '.autosave.frsession'
-        folder = os.path.join(os.path.expanduser('~'), '.framereviewer', 'recovery')
-        return os.path.join(folder, controller.session.id + '.frsession')
+        return os.path.join(self._recovery_directory(), controller.session.id + '.frsession')
+
+    @staticmethod
+    def _recovery_directory():
+        return os.path.join(os.path.expanduser('~'), '.framereviewer', 'recovery')
 
     def _link_shotgrid_version(self, version, site, project, shot, path):
         """Attach real Flow Version identity to an existing logical Source."""
@@ -1876,19 +1879,119 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self._restoring_review = False
 
     def _choose_session(self):
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, 'Open review session', self._notes_directory(),
-            'FrameReviewer Sessions (*.frsession);;All Files (*)')
-        if path:
-            self._open_session(path, remember_recent=True)
+        dialog = QtWidgets.QFileDialog(self)
+        try:
+            # Qt's sidebar lets the same picker reach unnamed autosaves.
+            # Named autosaves sit beside their original and match the filter.
+            dialog.setOption(QtWidgets.QFileDialog.DontUseNativeDialog)
+            dialog.setWindowTitle('Open Session')
+            dialog.setFileMode(QtWidgets.QFileDialog.ExistingFile)
+            dialog.setNameFilter('FrameReviewer Sessions (*.frsession)')
+            folder = (os.path.dirname(self.session_controller.path)
+                      if self.session_controller.path else self._notes_directory())
+            dialog.setDirectory(folder)
+            recovery = self._recovery_directory()
+            if os.path.isdir(recovery):
+                shortcut = QtCore.QUrl.fromLocalFile(recovery)
+                shortcuts = dialog.sidebarUrls()
+                if shortcut not in shortcuts:
+                    dialog.setSidebarUrls(shortcuts + [shortcut])
+            if exec_modal(dialog):
+                self._open_session(dialog.selectedFiles()[0], remember_recent=True)
+        finally:
+            dialog.deleteLater()
 
-    def _choose_recovery(self):
-        folder = os.path.dirname(self._recovery_path())
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, 'Recover autosaved review', folder,
-            'FrameReviewer Recovery (*.frsession);;All Files (*)')
-        if path:
-            self._open_session(path, remember_recent=True)
+    def _close_session(self):
+        if self._export_job is not None:
+            self.status_lbl.setText('Finish or cancel the export before closing the session.')
+            return False
+        controller = self.session_controller
+        self._capture_current_review()
+        self._remember_session_view()
+        if controller.has_unsaved_changes():
+            buttons = QtWidgets.QMessageBox
+            choice = buttons.question(
+                self, 'Close Session', 'Save changes before closing this session?',
+                buttons.Save | buttons.Discard | buttons.Cancel, buttons.Save)
+            if choice == buttons.Save:
+                if not self._save_session():
+                    return False
+            elif choice != buttons.Discard:
+                return False
+
+        self.session_controller = SessionController(mapper=controller.mapper)
+        self._clear_session_media()
+        self.playlist_panel.set_session(self.session_controller)
+        self.playlist_panel.mode_combo.setCurrentIndex(
+            self.playlist_panel.mode_combo.findData('sequence'))
+        self.playlist_panel.set_comparison_parameters({})
+        self._set_media_window_title()
+        self.status_lbl.setText('Session closed.')
+        return True
+
+    def _clear_session_media(self):
+        """Leave the window open while releasing the current session preview."""
+        self._media_open_generation += 1
+        self._navigation_generation += 1
+        scene_state.invalidate_pending_restore(self)
+        self._launch_state = self._launch_media = None
+        self._open_probe_timer.stop()
+        self._scene_state_timer.stop()
+        self._lane_timer.stop()
+        self._needs_open_lanes = False
+        self._maya_read_timer.stop()
+        self._maya_write_timer.stop()
+        self._queued_player_frame = self._queued_maya_frame = None
+        self.sync_btn.setChecked(False)
+
+        self.info = None
+        self._pending_crop_track = None
+        self._artist_seed_layouts.clear()
+        self._artist_track_result_mode = None
+        self._reference_path = self._playblast_path = None
+        self._clear_composition()
+        self._cancel_tracking_job()
+        self._clear_tracking(update=False)
+        self.player.unload()
+        self.waveform_job.cancel()
+        self.thumb_job.cancel()
+        self._task_end('waveform')
+        self._task_end('thumbs')
+        self._waveform_ready = self._thumbs_ready = False
+        self.timeline.clear_waveform()
+        self.timeline.clear_thumbnails()
+        self.timeline.clear_cache_ranges()
+        self.timeline.clear_cached_frames()
+        self._markers.clear()
+        self.timeline.set_markers(())
+        self.timeline.set_frame_count(1, self.player.fps)
+        self.timeline.set_range(0, 0)
+        self.timeline.set_frame(0)
+
+        self._suspend_undo = True
+        try:
+            self.surface.clear()
+            self.surface.set_placeholder_visible(True)
+            with quiet_signals(self.in_spin, self.out_spin):
+                self.in_spin.setRange(0, 0)
+                self.out_spin.setRange(0, 0)
+        finally:
+            self._suspend_undo = False
+        self._reset_undo()
+        self.frame_lbl.setText('0 / 0')
+        self.frame_lbl.setToolTip('Current frame / final frame')
+        self.media_name.setText('No media')
+        self.media_name.setToolTip('')
+        self.media_lbl.clear()
+        self.media_lbl.setToolTip('')
+        self.status_lbl.setToolTip('')
+        self.out_w_le.clear()
+        self.out_h_le.clear()
+        self.export_range_lbl.setText('No media loaded')
+        self.fps_combo.setItemText(self.fps_combo.findData('source'), 'Source')
+        self._set_enabled(False)
+        self._sync_missing_frame_menu()
+        self._update_reference_actions()
 
     def _open_session(self, path, remember_recent=False):
         try:
@@ -1918,16 +2021,14 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         finally:
             self.playlist_panel.set_suspended(False)
         current = controller.current
-        if current is not None:
-            resolved = controller.resolved_path(current)
-            if resolved and os.path.isfile(resolved):
-                self._load_path(resolved)
-            else:
-                self.player.stop_all(wait=True)
-                self.surface.clear()
-                self.surface.set_placeholder_visible(True)
-                self._set_media_window_title(path)
-                self.status_lbl.setText('Session loaded; current media is missing. Relink in Playlist.')
+        resolved = controller.resolved_path(current) if current is not None else None
+        if resolved and os.path.isfile(resolved):
+            self._load_path(resolved)
+        else:
+            self._clear_session_media()
+            self._set_media_window_title(path)
+            self.status_lbl.setText('Session loaded; current media is missing. Relink in Playlist.'
+                                    if current is not None else 'Empty session opened.')
         if session.view.get('composition_active', False):
             # The visible Playlist is Source-owned (one row per logical
             # Source), but an editorial record is OCCURRENCE-owned. A saved
@@ -1998,7 +2099,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return None
 
     def _remember_session_view(self):
-        if self.playlist_panel is not None:
+        controller = self.session_controller
+        if self.playlist_panel is not None and (controller.path or controller.session.sources):
             selected = [self.session_controller.source_for_path(path)
                         for path in self.playlist_panel.selected_paths()]
             self.session_controller.set_view(
