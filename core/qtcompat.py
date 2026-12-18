@@ -8,6 +8,8 @@ QMediaPlayer path is available or whether it must fall back to frame stepping.
 """
 from __future__ import absolute_import
 
+from contextlib import contextmanager
+
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
     from shiboken6 import wrapInstance
@@ -96,3 +98,21 @@ def add_to_current_maya_layout(widget):
     except Exception:
         pass
     return False
+
+
+@contextmanager
+def quiet_signals(*objects):
+    """Temporarily block Qt signals, preserving an outer block or an exception."""
+    previous = []
+    try:
+        for obj in objects:
+            previous.append((obj, obj.blockSignals(True)))
+        yield
+    finally:
+        for obj, blocked in reversed(previous):
+            obj.blockSignals(blocked)
+
+
+def exec_modal(widget, *args):
+    """Run a Qt dialog or menu under either supported binding."""
+    return (getattr(widget, 'exec', None) or widget.exec_)(*args)

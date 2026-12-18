@@ -108,7 +108,7 @@ class CompositeCache(QtCore.QObject):
     def shutdown(self):
         self._closed = True
         for member in self.members:
-            member.shutdown()
+            member.dispose()
         self._frames.clear()
 
     def render(self, frame):

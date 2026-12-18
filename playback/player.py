@@ -13,7 +13,7 @@ import math
 import sys
 import time
 
-from ..core.qtcompat import QtCore, QtGui, Signal, multimedia, IS_QT5
+from ..core.qtcompat import QtCore, QtGui, Signal, Slot, multimedia, IS_QT5
 from ..core import utils
 from .cache import FrameCache, CACHE_LOOKAHEAD, CACHE_MODES, CACHE_OFF
 from .scrub_index import ScrubIndex
@@ -117,6 +117,7 @@ class Player(QtCore.QObject):
         self._audio_output = None
         self._audio_path = None
         self._soundtrack = None
+        self._soundtrack_source = None
         self._audio_only = False
         self._sound_file = None
         self._pcm_unavailable = False
@@ -201,6 +202,7 @@ class Player(QtCore.QObject):
         self.cache.failed.connect(self._on_cache_failed)
         self.cache.set_range(self.in_frame, self.out_frame, self.loop)
 
+    @Slot(str)
     def _on_cache_failed(self, message):
         self._clear_scrub_preview()
         self.pause()
@@ -218,10 +220,16 @@ class Player(QtCore.QObject):
             from .soundtrack import SoundtrackJob
             job = SoundtrackJob(self.ffmpeg, self)
             self._soundtrack = job
-            job.ready.connect(lambda result: self._soundtrack_ready(job, path, result))
+            self._soundtrack_source = path
+            job.ready.connect(self._soundtrack_finished)
             job.start(path, self.info.duration, int(self.info.audio.get('channels') or 2))
         else:
             self._build_audio(path)
+
+    @Slot(str)
+    def _soundtrack_finished(self, path):
+        if self._soundtrack is not None:
+            self._soundtrack_ready(self._soundtrack, self._soundtrack_source, path)
 
     def _soundtrack_ready(self, job, original, path):
         if job is not self._soundtrack:
@@ -502,8 +510,7 @@ class Player(QtCore.QObject):
         self._fast_proxy = False
         self._fast_last = self._fast_feed = None
         if preview is not None:
-            preview.shutdown()
-            preview.deleteLater()
+            preview.dispose()
 
     def _finish_fast_preview(self):
         self._stop_fast_cache()
@@ -929,6 +936,7 @@ class Player(QtCore.QObject):
             self.framePresented.emit(frame)
         return True
 
+    @Slot(int, object)
     def _on_scrub_sample(self, frame, image):
         if (not self._show_scrub_samples or self.playing or
                 self.cache is None or self.cache.has(self.current_frame)):
@@ -957,6 +965,7 @@ class Player(QtCore.QObject):
             self._scrub_sample_frame = None
             self.surface.clear_scrub_preview()
 
+    @Slot(int)
     def _on_frame_ready(self, frame):
         if frame == self.current_frame and self._presented != frame:
             self._present(frame)
@@ -1098,12 +1107,17 @@ class Player(QtCore.QObject):
         self._close_audio_device()
         if self._soundtrack is not None:
             job, self._soundtrack = self._soundtrack, None
+            self._soundtrack_source = None
+            job.ready.disconnect(self._soundtrack_finished)
             job.close()
             job.deleteLater()
         if self.cache is not None:
-            self.cache.shutdown()
-            self.cache.deleteLater()
-            self.cache = None
+            cache, self.cache = self.cache, None
+            if isinstance(cache, FrameCache):
+                cache.dispose()
+            else:
+                cache.shutdown()
+                cache.deleteLater()
         self._presented = None
         return True
 

@@ -2,7 +2,7 @@
 """Small reusable Qt widgets shared by application panels."""
 from __future__ import absolute_import
 
-from ..core.qtcompat import QtCore, QtGui, QtWidgets, Signal
+from ..core.qtcompat import QtCore, QtGui, QtWidgets, Signal, exec_modal
 
 
 class VolumeButton(QtWidgets.QToolButton):
@@ -156,3 +156,21 @@ class OptionBoxAction(QtWidgets.QWidgetAction):
         if popup is not None:
             popup.close()
         signal.emit()
+
+
+def show_text_report(parent, title, text, size, copy_label='Copy'):
+    """Display a read-only diagnostic with a local clipboard action."""
+    dialog = QtWidgets.QDialog(parent)
+    dialog.setWindowTitle(title)
+    dialog.resize(*size)
+    layout = QtWidgets.QVBoxLayout(dialog)
+    details = QtWidgets.QPlainTextEdit(text, dialog)
+    details.setReadOnly(True)
+    layout.addWidget(details)
+    buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
+    copy = buttons.addButton(copy_label, QtWidgets.QDialogButtonBox.ActionRole)
+    copy.clicked.connect(lambda: QtWidgets.QApplication.clipboard().setText(text))
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    exec_modal(dialog)
+    dialog.deleteLater()

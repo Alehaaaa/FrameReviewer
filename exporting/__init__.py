@@ -9,8 +9,10 @@ __all__ = ['ExportJob', 'ExportOptionsDialog']
 
 
 def __getattr__(name):  # lazy, so importing the package never forces Qt early
-    if name in ('ExportJob', 'ExportOptionsDialog'):
-        from .controller import ExportJob, ExportOptionsDialog
-        return {'ExportJob': ExportJob,
-                'ExportOptionsDialog': ExportOptionsDialog}[name]
+    if name == 'ExportJob':
+        from .controller import ExportJob
+        return ExportJob
+    if name == 'ExportOptionsDialog':
+        from .dialog import ExportOptionsDialog
+        return ExportOptionsDialog
     raise AttributeError(name)

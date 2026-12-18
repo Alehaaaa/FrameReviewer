@@ -1,7 +1,7 @@
 """A temporary audio-only input for Maya's macOS multimedia backend."""
 import os
 
-from ..core.qtcompat import QtCore, Signal
+from ..core.qtcompat import QtCore, Signal, Slot
 from ..core.scratch import ScratchDirectory
 from ..media.ffmpeg import configure_process
 
@@ -18,7 +18,12 @@ class SoundtrackJob(QtCore.QObject):
     def __init__(self, ffmpeg, parent=None):
         super().__init__(parent)
         self.ffmpeg = ffmpeg
-        self._proc = None
+        self._proc = configure_process(QtCore.QProcess(self))
+        self._proc.setStandardOutputFile(QtCore.QProcess.nullDevice())
+        self._proc.setStandardErrorFile(QtCore.QProcess.nullDevice())
+        self._proc.finished.connect(self._on_finished)
+        self._proc.errorOccurred.connect(self._on_error)
+        self._active = False
         self._folder = None
         self._path = None
         self._timer = QtCore.QTimer(self)
@@ -49,24 +54,26 @@ class SoundtrackJob(QtCore.QObject):
             args += ['-t', '{:.6f}'.format(duration + OUTPUT_TAIL_SECONDS)]
         args += ['-c:a', 'pcm_s16le'] if pcm else ['-c:a', 'aac', '-b:a', '192k']
         args.append(self._path)
-        proc = configure_process(QtCore.QProcess(QtCore.QCoreApplication.instance()))
-        proc.setStandardOutputFile(QtCore.QProcess.nullDevice())
-        proc.setStandardErrorFile(QtCore.QProcess.nullDevice())
-        proc.finished.connect(lambda code, status: self._done(
-            proc, code == 0 and status == QtCore.QProcess.NormalExit))
-        proc.errorOccurred.connect(lambda error: self._done(proc, False)
-                                   if error == QtCore.QProcess.FailedToStart else None)
-        self._proc = proc
-        proc.start(self.ffmpeg, args)
-        if self._proc is proc:
+        self._active = True
+        self._proc.start(self.ffmpeg, args)
+        if self._active:
             self._timer.start(TIMEOUT_MS)
 
-    def _done(self, proc, ok):
-        if proc is not self._proc:
+    @Slot()
+    def _on_finished(self):
+        proc = self._proc
+        self._done(proc.exitCode() == 0 and proc.exitStatus() == QtCore.QProcess.NormalExit)
+
+    @Slot()
+    def _on_error(self):
+        if self._proc.error() == QtCore.QProcess.FailedToStart:
+            self._done(False)
+
+    def _done(self, ok):
+        if not self._active:
             return
-        self._proc = None
+        self._active = False
         self._timer.stop()
-        self._dispose(proc)
         try:
             valid = ok and os.path.getsize(self._path) > 1024
         except OSError:
@@ -75,28 +82,18 @@ class SoundtrackJob(QtCore.QObject):
             self.close()
         self.ready.emit(self._path if valid else '')
 
+    @Slot()
     def _timeout(self):
-        if self._proc is not None:
+        if self._active:
             self.close()
             self.ready.emit('')
 
-    @staticmethod
-    def _dispose(proc, cancel=False):
-        for signal in (proc.finished, proc.errorOccurred):
-            try:
-                signal.disconnect()
-            except RuntimeError:
-                pass
-        if cancel and proc.state() != QtCore.QProcess.NotRunning:
-            proc.kill()
-            proc.waitForFinished(250)
-        proc.deleteLater()
-
     def close(self):
+        self._active = False
         self._timer.stop()
-        proc, self._proc = self._proc, None
-        if proc is not None:
-            self._dispose(proc, cancel=True)
+        if self._proc.state() != QtCore.QProcess.NotRunning:
+            self._proc.kill()
+            self._proc.waitForFinished(250)
         if self._folder is not None:
             self._folder.close()
         self._folder = None

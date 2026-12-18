@@ -24,7 +24,7 @@ import threading
 import time
 from functools import lru_cache
 
-from ..core.qtcompat import QtCore, QtGui, Signal
+from ..core.qtcompat import QtCore, QtGui, Signal, Slot
 from ..media.ffmpeg import media_environment, _no_window_kwargs
 from .cache_window import planned_frames
 
@@ -36,6 +36,7 @@ CACHE_MODES = (CACHE_OFF, CACHE_REGION, CACHE_LOOKAHEAD)
 DEFAULT_CACHE_MB = 2048
 DEFAULT_DECODE_WIDTH = 2048
 PENDING_FRAMES = 4
+_DELIVERY_TYPE = QtCore.QEvent.Type(QtCore.QEvent.registerEventType())
 SCRUB_RESTART_SECONDS = .040
 SCRUB_FIRST_SAMPLE_SECONDS = .125
 
@@ -203,7 +204,6 @@ class FrameCache(QtCore.QObject):
     frameReady = Signal(int)          # GUI thread: a frame became available
     changed = Signal(object, object)  # cached ranges, wanted window
     failed = Signal(str)
-    _delivery_ready = Signal()
 
     def __init__(self, ffmpeg, frame_count, fps, width, height, files=None,
                  movie=None, budget_mb=DEFAULT_CACHE_MB,
@@ -226,6 +226,7 @@ class FrameCache(QtCore.QObject):
         self._condition = threading.Condition()
         self._generation = 0
         self._decoder = None
+        self._movie_workers = set()
         self._pool = set()
         self._queue = []
         self._inflight = set()
@@ -248,7 +249,8 @@ class FrameCache(QtCore.QObject):
         self._seek_timer.setSingleShot(True)
         self._seek_timer.timeout.connect(self._schedule)
         self._delivery_queued = False
-        self._delivery_ready.connect(self._flush_delivered, QtCore.Qt.QueuedConnection)
+        self._retire_timer = None
+        self._disposed = False
 
     # -- public ----------------------------------------------------------
     @property
@@ -324,16 +326,51 @@ class FrameCache(QtCore.QObject):
         self.focus(frame, direction)
 
     def shutdown(self):
-        self._closed = True
-        self._seek_timer.stop()
-        self._generation += 1
-        self._stop_decoder()
         with self._condition:
+            self._closed = True
+            self._generation += 1
             self._queue = []
             self._pending = []
             self._scrub_sample = None
+            self._delivery_queued = False
             self._condition.notify_all()
+        QtCore.QCoreApplication.removePostedEvents(self, int(_DELIVERY_TYPE))
+        self._seek_timer.stop()
+        self._stop_decoder()
         self._frames.clear()
+
+    def dispose(self):
+        """Close now; delete the Qt object only after its workers unwind."""
+        if self._disposed:
+            return
+        self._disposed = True
+        self.shutdown()
+        if self._workers_done():
+            self.deleteLater()
+            return
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            # Keep draining caches alive past a panel's deferred deletion.
+            self.setParent(app)
+        self._retire_timer = QtCore.QTimer(self)
+        self._retire_timer.timeout.connect(self._retire_if_idle)
+        self._retire_timer.start(12)
+
+    def _workers_done(self):
+        with self._condition:
+            return not self._movie_workers and not self._pool
+
+    @Slot()
+    def _retire_if_idle(self):
+        if self._workers_done():
+            self._retire_timer.stop()
+            self.deleteLater()
+
+    def event(self, event):
+        if event.type() == _DELIVERY_TYPE:
+            self._flush_delivered()
+            return True
+        return super().event(event)
 
     def wanted(self, *, prefetch_only=False):
         if not self._active:
@@ -450,6 +487,8 @@ class FrameCache(QtCore.QObject):
                                       start, end, self.size, self._generation, ceiling, threads,
                                       source_stride=self.source_stride)
         self._last_decoder_start = time.monotonic()
+        with self._condition:
+            self._movie_workers.add(self._decoder)
         self._decoder.start()
 
     def _movie_slot(self, decoder):
@@ -531,10 +570,11 @@ class FrameCache(QtCore.QObject):
         # on a timer, and decoding never paints from its worker thread.
         if not self._closed and not self._delivery_queued:
             self._delivery_queued = True
-            self._delivery_ready.emit()
+            QtCore.QCoreApplication.postEvent(self, QtCore.QEvent(_DELIVERY_TYPE))
 
     def _movie_exited(self, generation):
         with self._condition:
+            self._movie_workers.discard(threading.current_thread())
             if generation == self._generation:
                 self._queue_delivery_locked()
 

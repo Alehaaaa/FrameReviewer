@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Export dialog and the FFmpeg export job.
+"""The FFmpeg export job.
 
 Plain exports run one FFmpeg filter chain: trim the selected source frames,
 flip/crop/scale/burn-in, retime by the playback speed and resample to the
@@ -18,162 +18,15 @@ from contextlib import contextmanager
 from threading import Lock
 from fractions import Fraction
 
-from ..core.qtcompat import QtCore, QtGui, QtWidgets, Signal
+from ..core.qtcompat import QtCore, QtGui, Signal
 from ..media.ffmpeg import _no_window_kwargs, media_environment
 from ..core import utils
 from ..core.scratch import ScratchDirectory, sweep_scratch
-from ..viewer import tracking
-from .. import style
+from ..viewer import tracking, tracking_geometry
 from .spec import (ExportSpec, verify_output, output_frame_count, sequence_files,
                    sequence_output_pattern)
 from . import burnin
-
-from .destination import existing_parent
-
-
-class ExportOptionsDialog(QtWidgets.QDialog):
-    def __init__(self, parent, input_path, default_dir):
-        QtWidgets.QDialog.__init__(self, parent)
-        self.image_extension = '.jpg'
-        self._default_dir = default_dir
-        self._overwrite_conflicts = ()
-        self._approved_overwrites = ()
-        self.setWindowTitle('Export Media')
-        self.setMinimumWidth(540)
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(14, 14, 14, 14)
-        root.setSpacing(8)
-
-        root.addWidget(QtWidgets.QLabel('Output name'))
-        self.name_le = QtWidgets.QLineEdit(utils.name_from_path(input_path))
-        root.addWidget(self.name_le)
-
-        modes = QtWidgets.QHBoxLayout()
-        self.video_cb = QtWidgets.QCheckBox('Video .mp4')
-        self.sequence_cb = QtWidgets.QCheckBox('Image sequence .jpg')
-        self.video_cb.setChecked(True)
-        modes.addWidget(self.video_cb)
-        modes.addWidget(self.sequence_cb)
-        modes.addStretch()
-        root.addLayout(modes)
-
-        root.addWidget(QtWidgets.QLabel('Export directory'))
-        directory = QtWidgets.QHBoxLayout()
-        self.dir_le = QtWidgets.QLineEdit(default_dir)
-        self.dir_le.setReadOnly(True)
-        self.dir_le.setToolTip(default_dir)
-        self.dir_le.setAccessibleName('Export directory')
-        self.dir_btn = QtWidgets.QPushButton('Choose…')
-        directory.addWidget(self.dir_le, 1)
-        directory.addWidget(self.dir_btn)
-        root.addLayout(directory)
-
-        self.warning = QtWidgets.QLabel()
-        self.warning.setWordWrap(True)
-        self.warning.setTextFormat(QtCore.Qt.PlainText)
-        self.warning.setStyleSheet('color:%s;' % style.WARNING)
-        self.warning.hide()
-        root.addWidget(self.warning)
-        self.overwrite_cb = QtWidgets.QCheckBox('Overwrite existing selected outputs')
-        self.overwrite_cb.hide()
-        root.addWidget(self.overwrite_cb)
-
-        actions = QtWidgets.QHBoxLayout()
-        actions.addStretch()
-        cancel = QtWidgets.QPushButton('Cancel')
-        self.export_btn = QtWidgets.QPushButton('Export')
-        actions.addWidget(cancel)
-        actions.addWidget(self.export_btn)
-        root.addLayout(actions)
-
-        self.name_le.textChanged.connect(self._refresh)
-        self.video_cb.toggled.connect(self._refresh)
-        self.sequence_cb.toggled.connect(self._refresh)
-        self.overwrite_cb.toggled.connect(self._refresh)
-        self.dir_btn.clicked.connect(self._choose_dir)
-        cancel.clicked.connect(self.reject)
-        self.export_btn.setDefault(True)
-        self.export_btn.clicked.connect(self._accept_checked)
-        self._refresh()
-
-    def name(self):
-        return self.name_le.text().strip()
-
-    def directory(self):
-        return self.dir_le.text()
-
-    def paths(self):
-        directory, name = self.directory(), self.name()
-        result = []
-        if self.video_cb.isChecked():
-            result.append(os.path.join(directory, name + '.mp4'))
-        if self.sequence_cb.isChecked():
-            result.append(os.path.join(directory, name,
-                                       name + '.####' + self.image_extension))
-        return result
-
-    def conflicts(self):
-        directory, name = self.directory(), self.name()
-        found = []
-        if not utils.valid_name(name) or not os.path.isdir(directory):
-            return found
-        if self.video_cb.isChecked():
-            path = os.path.join(directory, name + '.mp4')
-            if os.path.lexists(path):
-                found.append(path)
-        if self.sequence_cb.isChecked():
-            path = os.path.join(directory, name)
-            if os.path.lexists(path):
-                found.append(path)
-        return found
-
-    def _choose_dir(self):
-        start = existing_parent(self.directory()) or os.path.expanduser('~')
-        path = QtWidgets.QFileDialog.getExistingDirectory(self, 'Export directory', start)
-        if path:
-            self.dir_le.setText(path)
-            self.dir_le.setToolTip(path)
-            self._refresh()
-
-    def _refresh(self, *args):
-        directory = self.directory()
-        # The project folder may not exist yet. The export worker creates
-        # it only after the user accepts, just as it does for sequences.
-        ancestor = existing_parent(directory)
-        can_use = (os.path.isdir(directory) and os.access(directory, os.W_OK)) or (
-            directory == self._default_dir and bool(ancestor) and os.access(ancestor, os.W_OK))
-        valid = (utils.valid_name(self.name()) and can_use
-                 and (self.video_cb.isChecked() or self.sequence_cb.isChecked()))
-        conflicts = tuple(self.conflicts()) if valid else ()
-        if not valid:
-            message = 'Enter a valid name, a writable folder, and select at least one output.'
-        elif conflicts:
-            message = 'Existing output will be replaced:\n' + '\n'.join(conflicts)
-        else:
-            message = ''
-        self.warning.setText(message)
-        self.warning.setVisible(bool(message))
-        if conflicts != self._overwrite_conflicts:
-            self.overwrite_cb.blockSignals(True)
-            self.overwrite_cb.setChecked(False)
-            self.overwrite_cb.blockSignals(False)
-            self._overwrite_conflicts = conflicts
-        self.overwrite_cb.setVisible(bool(conflicts))
-        self.export_btn.setEnabled(bool(valid and (not conflicts or self.overwrite_cb.isChecked())))
-
-    def approved_overwrites(self):
-        return self._approved_overwrites
-
-    def _accept_checked(self):
-        self._refresh()
-        if self.export_btn.isEnabled():
-            approved = set(self._overwrite_conflicts)
-            self._approved_overwrites = tuple(
-                path for path in self.paths()
-                if path in approved or (path.endswith(self.image_extension)
-                                        and os.path.dirname(path) in approved))
-            self.accept()
-
+from .sequence_publish import SequenceRecoveryError, publish_sequence
 
 class ExportJob(QtCore.QThread):
     progress = Signal(int)
@@ -474,9 +327,8 @@ class ExportJob(QtCore.QThread):
         w, h = c['tracking_size'] or original[2:]
         w = int(utils.clamp(w, 2, self.width))
         h = int(utils.clamp(h, 2, self.height))
-        x = int(utils.clamp(round(cx + dx - w / 2), 0, self.width - w))
-        y = int(utils.clamp(round(cy + dy - h / 2), 0, self.height - h))
-        return x, y, w, h
+        return tracking_geometry.centered_crop((cx + dx, cy + dy), (w, h),
+                                               (self.width, self.height))
 
     def _nearest_quad(self, index):
         """Apply crop edits to the tracked corners in the displayed coordinate space."""
@@ -583,35 +435,30 @@ class ExportJob(QtCore.QThread):
 
         self._stream(frames(), width, height, 'rgba', rendered=True)
 
+    def _check_cancelled(self):
+        if self.isInterruptionRequested():
+            raise RuntimeError('Export cancelled')
+
     def run(self):
         c = self.ctx
         requested = c['path']
         stage = None
+        retain_recovery = False
         try:
-            if self.isInterruptionRequested():
-                raise RuntimeError('Export cancelled')
+            self._check_cancelled()
             folder = os.path.abspath(os.path.dirname(self._output_path()) or '.')
             os.makedirs(folder, exist_ok=True)
-            spec = self.spec
+            overwrite = c.get('overwrite', True)
             if c['sequence']:
-                # Old frames from an earlier, longer export would survive an
-                # overwrite and break the frame count.
-                existing = sequence_files(requested, include_nonfiles=True)
-                if any(os.path.islink(path) or not os.path.isfile(path) for path in existing):
-                    raise RuntimeError('A sequence frame path is not a regular file.')
-                if existing and not c.get('overwrite', True):
+                if not overwrite and sequence_files(requested, include_nonfiles=True):
                     raise FileExistsError('Image sequence already exists: {}'.format(requested))
-                for stale in existing:
-                    os.remove(stale)
-            else:
-                # A cancel or encoder error must not truncate an existing movie.
-                if not c.get('overwrite', True) and os.path.lexists(requested):
-                    raise FileExistsError('Output already exists: {}'.format(requested))
-                sweep_scratch(folder)
-                stage = ScratchDirectory('export', parent=folder)
-                self._stage_scratch = stage
-                c['path'] = os.path.join(stage.path, os.path.basename(requested))
-                spec = ExportSpec.from_context(c, source_path=self.source)
+            elif not overwrite and os.path.lexists(requested):
+                raise FileExistsError('Output already exists: {}'.format(requested))
+            sweep_scratch(folder)
+            stage = ScratchDirectory('export', parent=folder)
+            self._stage_scratch = stage
+            c['path'] = os.path.join(stage.path, os.path.basename(requested))
+            spec = ExportSpec.from_context(c, source_path=self.source)
             if self.frame_renderer is not None:
                 self._rendered()
             elif ((c.get('tracking_enabled') and c.get('centers')) or
@@ -621,26 +468,36 @@ class ExportJob(QtCore.QThread):
                 self._tracked()
             else:
                 self._execute(self._final_args(self._source_args()))
-            if self.isInterruptionRequested():
-                raise RuntimeError('Export cancelled')
+            self._check_cancelled()
             verify_output(spec, ffmpeg=self.ffmpeg, runner=self._verify_movie)
-            if self.isInterruptionRequested():
-                raise RuntimeError('Export cancelled')
-            if stage:
-                if c.get('overwrite', True):
-                    os.replace(c['path'], requested)
-                else:
-                    # Exclusive publication even if the name appeared while rendering.
-                    os.link(c['path'], requested)
+            self._check_cancelled()
+            if c['sequence']:
+                publish_sequence(stage, c['path'], requested, overwrite, self._check_cancelled)
+            elif overwrite:
+                os.replace(c['path'], requested)
+            else:
+                # Exclusive publication even if the name appeared while rendering.
+                os.link(c['path'], requested)
             self.progress.emit(100)
             self.result.emit()
+        except SequenceRecoveryError as exc:
+            retain_recovery = True
+            self.error.emit(str(exc))
         except Exception as exc:
             self.error.emit(str(exc))
         finally:
             c['path'] = requested
             if stage:
                 self._stage_scratch = None
-                stage.close()
+                stage.close(discard=not retain_recovery)
             if self._input_temp:
                 self._input_temp.close()
                 self._input_temp = None
+
+
+def __getattr__(name):
+    # Older callers imported the dialog from the worker module.
+    if name == 'ExportOptionsDialog':
+        from .dialog import ExportOptionsDialog
+        return ExportOptionsDialog
+    raise AttributeError(name)

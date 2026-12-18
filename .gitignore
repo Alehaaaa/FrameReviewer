@@ -47,4 +47,9 @@ build/
 dist/
 *.egg-info/
 
-tests/
+# Keep the current regression suites; older local QA fixtures stay untracked.
+tests/*
+!tests/test_direct_export_streaming.py
+!tests/test_modular_tools.py
+!tests/test_playlist_ui.py
+!tests/test_scratch_ownership.py

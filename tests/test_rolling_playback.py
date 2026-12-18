@@ -141,14 +141,18 @@ class RealPlaybackTests(unittest.TestCase):
     def test_cache_delivery_is_queued_and_quiet_after_frames_arrive(self):
         from framereviewer.core.qtcompat import QtCore
         from framereviewer.playback.cache import FrameCache, CACHE_OFF
-        cache = FrameCache(FFMPEG, self.info.frame_count, 24, 96, 54,
-                           movie=self.path, mode=CACHE_OFF)
-        self.addCleanup(cache.shutdown)
-        seen = []
-        wakes = []
+        seen, wakes = [], []
+
+        class ObservedCache(FrameCache):
+            def _flush_delivered(self):
+                wakes.append(True)
+                super()._flush_delivered()
+
+        cache = ObservedCache(FFMPEG, self.info.frame_count, 24, 96, 54,
+                              movie=self.path, mode=CACHE_OFF)
+        self.addCleanup(cache.dispose)
         cache.frameReady.connect(
             lambda frame: seen.append((frame, QtCore.QThread.currentThread() == self.app.thread())))
-        cache._delivery_ready.connect(lambda: wakes.append(True), QtCore.Qt.QueuedConnection)
         cache.focus(390)
         self.until(lambda: cache.has(390))
         self.assertIn((390, True), seen)
@@ -163,6 +167,31 @@ class RealPlaybackTests(unittest.TestCase):
         cache.focus(8)
         self.until(lambda: cache.has(8))
         self.assertIn((8, True), seen)
+
+    def test_cache_disposal_waits_for_decoder_retirement(self):
+        from framereviewer.core.qtcompat import QtCore
+        from framereviewer.playback.cache import FrameCache
+
+        owner = QtCore.QObject()
+        cache = FrameCache(FFMPEG, self.info.frame_count, 24, 96, 54, parent=owner)
+        worker = object()
+        cache._movie_workers.add(worker)
+        destroyed = []
+        cache.destroyed.connect(lambda: destroyed.append(True))
+        cache.dispose()
+        owner.deleteLater()
+        QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+        self.assertEqual(destroyed, [])
+        self.assertIs(cache.parent(), self.app)
+        with cache._condition:
+            cache._movie_workers.discard(worker)
+
+        def retired():
+            QtCore.QCoreApplication.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
+            return bool(destroyed)
+
+        self.until(retired)
+        self.assertEqual(destroyed, [True])
 
     def test_rapid_seek_reverse_and_marked_wrap_are_frame_accurate(self):
         cache = self.new_cache()
@@ -659,9 +688,14 @@ class RealPlaybackTests(unittest.TestCase):
 
     def test_open_does_not_initialize_audio_before_picture(self):
         import sys
+        from framereviewer.core.qtcompat import QtCore
         from framereviewer.playback.player import Player
         from unittest.mock import Mock, patch
         player = Player(FFMPEG, Mock())
+        # A plain processEvents() does not drain DeferredDelete. Force
+        # deletion after shutdown to catch PySide audio teardown regressions.
+        self.addCleanup(QtCore.QCoreApplication.sendPostedEvents, None,
+                        QtCore.QEvent.DeferredDelete)
         self.addCleanup(player.shutdown)
         with patch.object(player, '_build_audio') as audio:
             player.load(self.info)

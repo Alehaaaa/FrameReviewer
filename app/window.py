@@ -22,10 +22,11 @@ import sys
 from ..core.qtcompat import (QtCore, QtGui, QtWidgets, QAction, QActionGroup, QShortcut,
                        HAVE_MAYA_DOCKING,
                        MayaQWidgetDockableMixin, maya_main_window,
-                       add_to_current_maya_layout, cmds)
+                       add_to_current_maya_layout, cmds, exec_modal, quiet_signals)
 from .. import style
 from ..core import utils
 from ..core.scratch import start_scratch_sweep
+from ..exporting.queue import ExportQueue
 from ..media import ffmpeg as ffmpegtools
 from ..media.background import LatestMediaWork
 from ..viewer.surface import PlaybackSurface
@@ -34,7 +35,8 @@ from ..playback.player import Player, CacheSettings, display_files
 from ..playback.composite import CompositeCache
 from ..playback.waveform import WaveformJob
 from ..playback.thumbnails import ThumbnailStripJob
-from ..viewer.tracking_options import TRACKING_MODES, tracking_installed
+from ..viewer import tracking_geometry
+from ..viewer.tracking_options import tracking_installed
 from .settings import Settings
 from ..core.undo import UndoStack
 from . import scene_state
@@ -42,13 +44,14 @@ from .scene_state import ScenePersistence
 from .session_controller import SessionController
 from ..media.resolver import SourceResolver, collapse_sequences, folder_media
 from ..viewer.surface import dropped_paths
-from ..media.playlist import PlaylistPanel
 from ..playback import composition as composition_mod
-from ..notes import serialization as note_serialization
-from ..notes.tool_registry import TOOL_SPECS as NOTE_TOOL_SPECS, TOOL_BY_ID, tool_defaults
-from ..tools import WORKSPACE_TOOLS
-from ..widgets import CompactStack, OptionBoxAction, VolumeButton
-from ..widgets.sidebar import SidebarBuilder, sidebar_field, sidebar_scroll
+from ..notes import review_io, serialization as note_serialization
+from ..notes.tool_registry import TOOL_BY_ID, tool_defaults
+from ..tools import TOOL_SPECS, TOOLS_BY_KEY
+from ..widgets import OptionBoxAction, VolumeButton
+from ..widgets.common import show_text_report
+from ..widgets.sidebar import SidebarBuilder, sidebar_scroll
+from .tool_panels import build_panels, expose_controls
 from ..widgets.sidebar_style import sidebar_stylesheet
 
 THUMB_LANE_H = 36
@@ -148,12 +151,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._thumbs_ready = False
 
         # export state
-        self._export_job = None
-        self._direct_export_pending = []
-        self._direct_export_done = []
-        self._direct_export_failed = False
-        self._direct_export_error = None
-        self._direct_export_cancelled = False
+        self._export_queue = ExportQueue(self)
 
         # status-bar task progress (export, tracking, thumbnails, waveform, ...)
         self._tasks = {}
@@ -172,7 +170,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._current_draw_mode = 'brush'
         self._draw_tool_sizes = tool_defaults()
         # Shared by the main Tools menu, tool rail and its context menu.
-        self._tool_specs = WORKSPACE_TOOLS
+        self._tool_specs = TOOL_SPECS
 
         self.surface = PlaybackSurface()
         # Keyboard shortcuts are window-subtree scoped (WidgetWithChildrenShortcut)
@@ -235,19 +233,13 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._connect_preference_saving()
         # Restore persisted onion settings after UI wiring; these settings are
         # display-only and never modify the exported annotation data.
-        for control, setting in (
-                (self.onion_enable, self.settings.get_bool('onion/enabled', False)),
-                (self.onion_before, self.settings.get_int('onion/before', 2)),
-                (self.onion_after, self.settings.get_int('onion/after', 2)),
-                (self.onion_opacity, self.settings.get_int('onion/opacity', 35)),
-                (self.onion_falloff, self.settings.get_bool('onion/falloff', True)),
-                (self.onion_tint, self.settings.get_bool('onion/tint', True))):
-            control.blockSignals(True)
-            if isinstance(control, QtWidgets.QCheckBox):
-                control.setChecked(setting)
-            else:
-                control.setValue(setting)
-            control.blockSignals(False)
+        for name, control, default in self._onion_controls():
+            key = 'onion/' + name
+            with quiet_signals(control):
+                if isinstance(default, bool):
+                    control.setChecked(self.settings.get_bool(key, default))
+                else:
+                    control.setValue(self.settings.get_int(key, default))
         self._update_onion_skin()
         self._set_enabled(False)
         self.surface.set_placeholder_visible(True)
@@ -284,19 +276,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         selected_index = self.tracking_mode.findData(selected_mode)
         if selected_index >= 0:
             self.tracking_mode.setCurrentIndex(selected_index)
-        self.act_thumbs.setChecked(settings.get_bool('view/thumbnails', True))
-        self.act_wave.setChecked(settings.get_bool('view/waveform', True))
         first_organized_launch = not settings.contains('ui/organized_layout_v2')
-        self.act_side.setChecked(
-            True if first_organized_launch else
-            settings.get_bool('view/side_panel', True))
-        for act, key in ((self.act_toolbar, 'view/toolbar'),
-                         (self.act_timeline, 'view/timeline'),
-                         (self.act_transport, 'view/transport'),
-                         (self.act_statusbar, 'view/statusbar')):
-            act.setChecked(settings.get_bool(key, True))
+        for action, key in self._view_toggle_preferences():
+            enabled = settings.get_bool(key, True)
+            action.setChecked(enabled or (action is self.act_side and first_organized_launch))
         settings.set('ui/organized_layout_v2', True)
-        self.act_crop.setChecked(settings.get_bool('view/crop_overlay', True))
         self.reference_point_cb.setChecked(
             self._tracking_available and settings.get_bool('tracking/reference_point', False))
         composition_mode = settings.get_str(
@@ -325,9 +309,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._set_draw_mode('brush')
         self.sync_player_to_maya.setChecked(settings.get_bool('sync/player_to_maya', True))
         self.sync_maya_to_player.setChecked(settings.get_bool('sync/maya_to_player', True))
-        self.sync_offset_spin.blockSignals(True)
-        self.sync_offset_spin.setValue(settings.get_int('sync/offset', 0))
-        self.sync_offset_spin.blockSignals(False)
+        with quiet_signals(self.sync_offset_spin):
+            self.sync_offset_spin.setValue(settings.get_int('sync/offset', 0))
         # The widget may start in its default state and never emit toggled.
         self.timeline.set_thumbnails_visible(self.act_thumbs.isChecked())
         self.timeline.set_waveform_visible(self.act_wave.isChecked())
@@ -346,20 +329,19 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if splitter_state is not None:
             self._splitter.restoreState(splitter_state)
 
+    def _view_toggle_preferences(self):
+        return (
+            (self.act_thumbs, 'view/thumbnails'), (self.act_wave, 'view/waveform'),
+            (self.act_side, 'view/side_panel'), (self.act_toolbar, 'view/toolbar'),
+            (self.act_timeline, 'view/timeline'), (self.act_transport, 'view/transport'),
+            (self.act_statusbar, 'view/statusbar'), (self.act_crop, 'view/crop_overlay'),
+        )
+
     def _connect_preference_saving(self):
-        for action, key in (
-            (self.act_loop, 'playback/loop'),
-            (self.act_thumbs, 'view/thumbnails'),
-            (self.act_wave, 'view/waveform'),
-            (self.act_side, 'view/side_panel'),
-            (self.act_toolbar, 'view/toolbar'),
-            (self.act_timeline, 'view/timeline'),
-            (self.act_transport, 'view/transport'),
-            (self.act_statusbar, 'view/statusbar'),
-            (self.act_crop, 'view/crop_overlay'),
-            (self.sync_player_to_maya, 'sync/player_to_maya'),
-            (self.sync_maya_to_player, 'sync/maya_to_player'),
-        ):
+        for action, key in self._view_toggle_preferences() + (
+                (self.act_loop, 'playback/loop'),
+                (self.sync_player_to_maya, 'sync/player_to_maya'),
+                (self.sync_maya_to_player, 'sync/maya_to_player')):
             action.toggled.connect(
                 lambda enabled, name=key: self.settings.set(name, bool(enabled)))
         self.act_realtime.toggled.connect(
@@ -484,8 +466,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._tool_buttons = {}
         self._tool_group = QtWidgets.QButtonGroup(self)
         self._tool_group.setExclusive(True)
-        for key, _name, tooltip in self._tool_specs:
-            if key in ('draw', 'crop', 'export'):
+        for spec in self._tool_specs:
+            key = spec.key
+            if spec.divider:
                 divider = QtWidgets.QFrame()
                 divider.setObjectName('vcRailDivider')
                 divider.setFixedHeight(1)
@@ -497,8 +480,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             button.setAutoRaise(True)          # flat; the stylesheet draws state
             button.setIcon(self._icon(key))
             button.setIconSize(QtCore.QSize(21, 21))
-            button.setToolTip(tooltip)
-            button.setAccessibleName(_name)
+            button.setToolTip(spec.tooltip)
+            button.setAccessibleName(spec.title)
             button.setCheckable(True)
             button.setFixedSize(40, 40)
             font = button.font()
@@ -525,7 +508,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         return self.settings.get_bool('toolbar/%s' % key, True)
 
     def _enabled_tools(self):
-        return [key for key, _n, _t in self._tool_specs if self._tool_enabled(key)]
+        return [spec.key for spec in self._tool_specs if self._tool_enabled(spec.key)]
 
     def _apply_tool_visibility(self):
         """Show/hide each rail button to match its persisted enabled state."""
@@ -537,13 +520,14 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         header = menu.addAction('Tools')
         header.setEnabled(False)
         menu.addSeparator()
-        for key, name, _tooltip in self._tool_specs:
-            act = menu.addAction(name)
+        for spec in self._tool_specs:
+            key = spec.key
+            act = menu.addAction(spec.title)
             act.setCheckable(True)
             act.setChecked(self._tool_enabled(key))
             act.toggled.connect(
                 lambda enabled, k=key: self._set_tool_enabled(k, enabled))
-        menu.exec_(global_pos) if hasattr(menu, 'exec_') else menu.exec(global_pos)
+        exec_modal(menu, global_pos)
 
     def _set_tool_enabled(self, key, enabled):
         # Keep at least one tool in the rail.
@@ -799,13 +783,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         action(view_menu, 'Reset View Rotation',
                lambda: self._set_view_rotation(0))
         tools_menu = bar.addMenu('Tools')
-        for key, name, tooltip in self._tool_specs:
-            shortcut = {'media': 'V', 'playlist': 'P', 'crop': 'C', 'draw': 'D',
-                        'track': 'T', 'review': 'R', 'export': 'X',
-                        'shotgrid': 'G'}.get(key)
-            act = action(tools_menu, name, lambda selected=key: self._show_tool(selected),
-                         shortcut=shortcut)
-            act.setToolTip(tooltip)
+        for spec in self._tool_specs:
+            act = action(tools_menu, spec.title,
+                         lambda selected=spec.key: self._show_tool(selected),
+                         shortcut=spec.shortcut)
+            act.setToolTip(spec.tooltip)
         tools_menu.addSeparator()
         annotation_tools = tools_menu.addMenu('Annotation Tools')
         action(annotation_tools, 'Brush', lambda: self._activate_draw_mode('brush'),
@@ -897,467 +879,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         column.addWidget(self.tool_stack, 1)
         self._tool_pages = {}
         sidebar = SidebarBuilder(self.tool_stack, self._tool_pages)
-        page, section, hint = sidebar.page, sidebar.section, sidebar.hint
-        numeric_control = sidebar.numeric_control
-
-        media_page = page('media')
-        source = section(media_page, None)
-        self.media_name = QtWidgets.QLabel('No media')
-        self.media_name.setObjectName('vcSideTitle')
-        self.media_name.setTextFormat(QtCore.Qt.PlainText)
-        self.media_name.setWordWrap(True)
-        source.addWidget(self.media_name)
-        self.media_lbl = QtWidgets.QLabel()
-        self.media_lbl.setProperty('dim', True)
-        self.media_lbl.setWordWrap(True)
-        source.addWidget(self.media_lbl)
-        self.media_import_btn = QtWidgets.QPushButton('Open Media…')
-        self.media_import_btn.setIcon(self._icon('media'))
-        self.media_import_btn.setProperty('role', 'primary')
-        sidebar.action_bar('media').addWidget(self.media_import_btn)
-        sidebar.rule(media_page)
-        navigation = section(media_page, 'Markers')
-        self.media_prev_marker_btn = QtWidgets.QPushButton('Previous Marker')
-        self.media_next_marker_btn = QtWidgets.QPushButton('Next Marker')
-        self.media_prev_marker_btn.setIcon(self._icon('previous'))
-        self.media_next_marker_btn.setIcon(self._icon('next'))
-        marker_row = QtWidgets.QHBoxLayout()
-        marker_row.addWidget(self.media_prev_marker_btn)
-        marker_row.addWidget(self.media_next_marker_btn)
-        navigation.addLayout(marker_row)
-        media_page.addStretch(1)
-
-        playlist_page = page('playlist', scrollable=False)
-        playlist_page.setContentsMargins(0, 0, 0, 0)
-        self.playlist_panel = PlaylistPanel()
-        self.playlist_panel.compositionChanged.connect(
-            self._on_composition_changed)
-        self.playlist_panel.comparisonParametersChanged.connect(
-            self._on_comparison_parameters_changed)
-        self.playlist_panel.sourcesChanged.connect(
-            lambda _ids: self._schedule_scene_state_save())
-        self.playlist_panel.relinkRequested.connect(self._relink_source)
-        self.playlist_panel.activateRequested.connect(self._activate_source)
-        self.playlist_panel.roleRequested.connect(self._switch_source_role)
-        playlist_page.addWidget(self.playlist_panel, 1)
-
-        crop_page = page('crop')
-        crop_options = section(crop_page, 'Frame bounds')
-        self.crop_help = hint('Drag on the image or enter exact pixel values.')
-        crop_options.addWidget(self.crop_help)
-        self.crop_lbl = QtWidgets.QLabel('Full frame')
-        self.crop_lbl.setWordWrap(True)
-        self.crop_lbl.setProperty('dim', True)
-        grid = QtWidgets.QGridLayout()
-        self._crop_fields = []
-        for i, caption in enumerate(('Left', 'Top', 'Width', 'Height')):
-            label = QtWidgets.QLabel(caption)
-            label.setProperty('dim', True)
-            field = QtWidgets.QSpinBox()
-            field.setRange(0 if i < 2 else 2, 32768)
-            field.setKeyboardTracking(False)
-            field.setAccessibleName('Crop ' + caption + ' in pixels')
-            field.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
-            label.setBuddy(field)
-            row, col = divmod(i, 2)
-            grid.addWidget(label, row * 2, col)
-            grid.addWidget(field, row * 2 + 1, col)
-            self._crop_fields.append(field)
-        crop_options.addLayout(grid)
-        self.crop_overlay_check = QtWidgets.QCheckBox('Show crop overlay')
-        self.crop_overlay_check.setChecked(True)
-        self.clear_crop_btn = QtWidgets.QPushButton('Full Frame')
-        self.clear_crop_btn.setToolTip('Remove the crop and return to the full frame')
-        self.apply_crop_btn = QtWidgets.QPushButton('Apply Crop')
-        self.apply_crop_btn.setProperty('role', 'primary')
-        self.apply_crop_btn.setEnabled(False)
-        self.clear_crop_btn.setEnabled(False)
-        crop_actions = QtWidgets.QHBoxLayout()
-        crop_actions.addWidget(self.apply_crop_btn, 1)
-        crop_actions.addWidget(self.clear_crop_btn)
-        crop_options.addWidget(self.crop_overlay_check)
-        crop_footer = sidebar.action_bar('crop')
-        crop_footer.addWidget(self.crop_lbl)
-        crop_footer.addLayout(crop_actions)
-        crop_page.addStretch(1)
-
-        draw_page = page('draw')
-        tools_box = section(draw_page, None)
-        tool_row = QtWidgets.QHBoxLayout()
-        tool_row.setSpacing(3)
-        self._draw_mode_buttons = {}
-        for spec in NOTE_TOOL_SPECS:
-            button = QtWidgets.QToolButton()
-            if spec.icon:
-                button.setIcon(self._icon(spec.icon))
-            else:
-                button.setText(spec.label[:1])
-                font = button.font()
-                font.setBold(True)
-                font.setPointSize(font.pointSize() + 2)
-                button.setFont(font)
-            button.setCheckable(True)
-            button.setAutoRaise(False)
-            button.setProperty('toolMode', True)
-            button.setFixedSize(32, 34)
-            button.setIconSize(QtCore.QSize(19, 19))
-            button.setToolTip(spec.tooltip)
-            button.setAccessibleName(spec.label)
-            tool_row.addWidget(button)
-            self._draw_mode_buttons[spec.id] = button
-        # Compatibility names keep signal wiring and third-party scripts stable
-        # while new tools only need one registry entry above.
-        self.select_mode_btn = self._draw_mode_buttons['select']
-        self.brush_mode_btn = self._draw_mode_buttons['brush']
-        self.eraser_mode_btn = self._draw_mode_buttons['eraser']
-        self.rect_mode_btn = self._draw_mode_buttons['rectangle']
-        self.ellipse_mode_btn = self._draw_mode_buttons['ellipse']
-        self.arrow_mode_btn = self._draw_mode_buttons['arrow']
-        self.text_mode_btn = self._draw_mode_buttons['text']
-        mode_buttons = tuple(self._draw_mode_buttons[spec.id]
-                             for spec in NOTE_TOOL_SPECS)
-        tool_row.addStretch(1)
-        self.brush_mode_btn.setChecked(True)
-        self.draw_mode_group = QtWidgets.QButtonGroup(self)
-        self.draw_mode_group.setExclusive(True)
-        for button in mode_buttons:
-            self.draw_mode_group.addButton(button)
-        tools_box.addLayout(tool_row)
-
-        sidebar.rule(draw_page)
-        brush = section(draw_page, 'Brush')
-        sidebar.rule(draw_page)
-        keys = section(draw_page, 'Frame notes')
-        sidebar.rule(draw_page)
-        note_options = section(draw_page, 'Annotation Settings')
-        self.draw_tip_title = brush.heading
-        self.draw_settings_stack = CompactStack()
-        brush.addWidget(self.draw_settings_stack)
-
-        select_settings = QtWidgets.QWidget()
-        select_layout = QtWidgets.QVBoxLayout(select_settings)
-        select_layout.setContentsMargins(0, 0, 0, 0)
-        select_layout.setSpacing(4)
-        select_hint = QtWidgets.QLabel(
-            'Click a note or drag around several. Shift-click changes the selection.')
-        select_hint.setWordWrap(True)
-        select_hint.setProperty('dim', True)
-        self.delete_selected_btn = QtWidgets.QPushButton('Delete Selected')
-        self.delete_selected_btn.setIcon(self._icon('clear-note'))
-        select_layout.addWidget(select_hint)
-        select_layout.addWidget(self.delete_selected_btn)
-        self.draw_settings_stack.addWidget(select_settings)
-
-        draw_settings = QtWidgets.QWidget()
-        draw_settings_layout = QtWidgets.QVBoxLayout(draw_settings)
-        draw_settings_layout.setContentsMargins(0, 0, 0, 0)
-        draw_settings_layout.setSpacing(4)
-        self.draw_settings_stack.addWidget(draw_settings)
-
-        self.draw_color_panel = QtWidgets.QWidget()
-        color_row = QtWidgets.QHBoxLayout(self.draw_color_panel)
-        color_row.setContentsMargins(0, 0, 0, 0)
-        color_row.setSpacing(6)
-        self.draw_color_btn = QtWidgets.QToolButton()
-        self.draw_color_btn.setFixedSize(34, 24)
-        self.draw_color_btn.setToolTip('Brush color')
-        popup_mode = getattr(QtWidgets.QToolButton, 'InstantPopup', None)
-        if popup_mode is None:
-            popup_mode = QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup
-        self.draw_color_btn.setPopupMode(popup_mode)
-        self.draw_color_menu = QtWidgets.QMenu(self.draw_color_btn)
-        self.draw_color_picker = None
-        self._draw_color = QtGui.QColor(style.DRAW_DEFAULT)
-        self.draw_color_menu.aboutToShow.connect(self._ensure_draw_color_picker)
-        self.draw_color_btn.setMenu(self.draw_color_menu)
-        color_row.addWidget(self.draw_color_btn)
-        self.draw_swatches = []
-        for color in style.DRAW_SWATCHES:
-            swatch = QtWidgets.QToolButton()
-            swatch.setFixedSize(22, 22)
-            swatch.setToolTip(color)
-            swatch.setStyleSheet('background:%s; border:1px solid %s;'
-                                 % (color, style.SWATCH_BORDER))
-            swatch.setProperty('brushColor', color)
-            self.draw_swatches.append(swatch)
-            color_row.addWidget(swatch)
-        color_row.addStretch(1)
-        draw_settings_layout.addWidget(self.draw_color_panel)
-
-        (self.draw_width_slider, self.draw_width,
-         self.draw_width_caption, self.draw_width_panel) = numeric_control(
-            draw_settings_layout, 'Size', 1, 100, 6, ' px')
-        (self.draw_opacity_slider, self.draw_opacity,
-         self.draw_opacity_caption, self.draw_opacity_panel) = numeric_control(
-            draw_settings_layout, 'Opacity', 1, 100, 100, '%')
-        (self.draw_smoothing_slider, self.draw_smoothing,
-         self.draw_smoothing_caption, self.draw_smoothing_panel) = numeric_control(
-            draw_settings_layout, 'Smooth', 0, 100, 20, '%')
-
-        dynamics = sidebar.subgroup(note_options, 'Pen Pressure')
-        self.pressure_card = dynamics.parentWidget()
-        dynamics_row = QtWidgets.QHBoxLayout()
-        self.pressure_size_check = QtWidgets.QCheckBox('Pressure controls size')
-        self.pressure_size_check.setChecked(True)
-        self.pressure_opacity_check = QtWidgets.QCheckBox('Pressure controls opacity')
-        self.pressure_size_check.setAccessibleName('Pen pressure controls size')
-        self.pressure_opacity_check.setAccessibleName('Pen pressure controls opacity')
-        self.pressure_size_check.setText('Size')
-        self.pressure_opacity_check.setText('Opacity')
-        dynamics_row.addWidget(self.pressure_size_check)
-        dynamics_row.addWidget(self.pressure_opacity_check)
-        dynamics.addLayout(dynamics_row)
-        pressure_row = QtWidgets.QHBoxLayout()
-        pressure_row.addWidget(QtWidgets.QLabel('Pressure'))
-        self.pressure_meter = QtWidgets.QProgressBar()
-        self.pressure_meter.setRange(0, 100)
-        self.pressure_meter.setValue(0)
-        self.pressure_meter.setTextVisible(False)
-        pressure_row.addWidget(self.pressure_meter, 1)
-        dynamics.addLayout(pressure_row)
-        self.tablet_status_lbl = QtWidgets.QLabel('Tablet pressure ready')
-        self.tablet_status_lbl.setWordWrap(True)
-        self.tablet_status_lbl.setProperty('dim', True)
-        dynamics.addWidget(self.tablet_status_lbl)
-        draw_nav = QtWidgets.QHBoxLayout()
-        self.prev_drawing_btn = QtWidgets.QToolButton()
-        self.prev_drawing_btn.setIcon(self._icon('previous'))
-        self.prev_drawing_btn.setToolTip('Previous annotated frame')
-        self.next_drawing_btn = QtWidgets.QToolButton()
-        self.next_drawing_btn.setIcon(self._icon('next'))
-        self.next_drawing_btn.setToolTip('Next annotated frame')
-        self.drawing_lbl = QtWidgets.QLabel('No notes on this frame')
-        self.drawing_lbl.setAlignment(QtCore.Qt.AlignCenter)
-        self.drawing_lbl.setWordWrap(True)
-        draw_nav.addWidget(self.prev_drawing_btn)
-        draw_nav.addWidget(self.drawing_lbl, 1)
-        draw_nav.addWidget(self.next_drawing_btn)
-        keys.addLayout(draw_nav)
-
-        edit_row = QtWidgets.QHBoxLayout()
-        self.undo_drawing_btn = QtWidgets.QToolButton()
-        self.undo_drawing_btn.setIcon(self._icon('undo'))
-        self.undo_drawing_btn.setToolTip('Undo stroke')
-        self.clear_drawing_btn = QtWidgets.QToolButton()
-        self.clear_drawing_btn.setIcon(self._icon('clear-note'))
-        self.clear_drawing_btn.setToolTip('Remove the current annotation key')
-        self.blank_drawing_btn = QtWidgets.QPushButton('Blank Key')
-        self.blank_drawing_btn.setProperty('role', 'primary')
-        self.blank_drawing_btn.setToolTip(
-            'Stop the previous annotation from holding past this frame')
-        edit_row.addWidget(self.undo_drawing_btn)
-        edit_row.addWidget(self.clear_drawing_btn)
-        edit_row.addWidget(self.blank_drawing_btn, 1)
-        keys.addLayout(edit_row)
-
-        for button in (self.prev_drawing_btn, self.next_drawing_btn,
-                       self.undo_drawing_btn, self.clear_drawing_btn):
-            button.setFixedSize(29, 27)
-            button.setIconSize(QtCore.QSize(16, 16))
-        onion = sidebar.subgroup(note_options, 'Onion Skin')
-        self.onion_enable = QtWidgets.QCheckBox('Show neighboring notes')
-        onion.addWidget(self.onion_enable)
-        depth_row = QtWidgets.QHBoxLayout()
-        self.onion_before = QtWidgets.QSpinBox()
-        self.onion_after = QtWidgets.QSpinBox()
-        self.onion_before.setAccessibleName('Previous annotation keys')
-        self.onion_after.setAccessibleName('Next annotation keys')
-        for control in (self.onion_before, self.onion_after):
-            control.setRange(0, 20)
-            control.setValue(2)
-        depth_row.addWidget(QtWidgets.QLabel('Before'))
-        depth_row.addWidget(self.onion_before)
-        depth_row.addWidget(QtWidgets.QLabel('After'))
-        depth_row.addWidget(self.onion_after)
-        onion.addLayout(depth_row)
-        opacity_row = QtWidgets.QHBoxLayout()
-        self.onion_opacity = QtWidgets.QSlider(QtCore.Qt.Horizontal)
-        self.onion_opacity.setRange(0, 100)
-        self.onion_opacity.setValue(35)
-        self.onion_opacity_label = QtWidgets.QLabel('35%')
-        opacity_row.addWidget(QtWidgets.QLabel('Opacity'))
-        opacity_row.addWidget(self.onion_opacity, 1)
-        opacity_row.addWidget(self.onion_opacity_label)
-        onion.addLayout(opacity_row)
-        option_row = QtWidgets.QHBoxLayout()
-        self.onion_falloff = QtWidgets.QCheckBox('Fade distance')
-        self.onion_falloff.setChecked(True)
-        self.onion_tint = QtWidgets.QCheckBox('Color sides')
-        self.onion_tint.setChecked(True)
-        option_row.addWidget(self.onion_falloff)
-        option_row.addWidget(self.onion_tint)
-        onion.addLayout(option_row)
-        manage = sidebar.subgroup(note_options, 'Files')
-        file_row = QtWidgets.QHBoxLayout()
-        self.import_notes_btn = QtWidgets.QToolButton()
-        self.import_notes_btn.setIcon(self._icon('import-notes'))
-        self.import_notes_btn.setText('Import')
-        self.export_notes_btn = QtWidgets.QToolButton()
-        self.export_notes_btn.setIcon(self._icon('save-notes'))
-        self.export_notes_btn.setText('Export')
-        for button in (self.import_notes_btn, self.export_notes_btn):
-            button.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-            button.setToolTip(button.text() + ' annotation notes')
-            file_row.addWidget(button, 1)
-        manage.addLayout(file_row)
-        self.delete_all_notes_btn = QtWidgets.QPushButton('Delete All Notes')
-        self.delete_all_notes_btn.setIcon(self._icon('clear-note'))
-        self.delete_all_notes_btn.setProperty('role', 'danger')
-        self.delete_all_notes_btn.setToolTip('Permanently remove every annotation key')
-        manage.addWidget(self.delete_all_notes_btn)
-        draw_page.addStretch(1)
-
-        track_page = page('track')
-        tracker = section(track_page, 'Set up the track')
-        track_footer = sidebar.action_bar('track')
-        self.tracking_mode = QtWidgets.QComboBox()
-        for value, description in TRACKING_MODES:
-            self.tracking_mode.addItem(description, value)
-        self.tracking_mode.setToolTip(
-            'The number of transform constraints. Perspective fits 4 or more '
-            'optical-flow image features, with outlier rejection.')
-        tracker.addWidget(self.tracking_mode)
-        self.track_btn = QtWidgets.QPushButton('Track Forward')
-        self.track_btn.setIcon(self._icon('track'))
-        self.track_btn.setProperty('role', 'primary')
-        self.clear_track_btn = QtWidgets.QPushButton('Clear Track')
-        track_footer.addWidget(self.track_btn)
-        self.correct_track_btn = QtWidgets.QPushButton('Correct Frame')
-        self.correct_track_btn.setToolTip(
-            'Position the tracked crop, then bake its offset into THIS '
-            'source-frame key only (translation mode). No motion is invented '
-            'for other frames; the correction can be undone.')
-        self.correct_track_btn.setProperty('role', 'utility')
-        self.clear_track_btn.setProperty('role', 'utility')
-        track_actions = QtWidgets.QHBoxLayout()
-        track_actions.addWidget(self.correct_track_btn)
-        track_actions.addWidget(self.clear_track_btn)
-        track_options = tracker
-        track_footer.addLayout(track_actions)
-        sidebar.rule(track_page)
-        preview_track = section(track_page, 'Viewer preview')
-        self.stabilize_view_cb = QtWidgets.QCheckBox('Stabilize view (preview only)')
-        self.stabilize_view_cb.setToolTip(
-            'Opt-in preview from verified translation tracks, including the '
-            'image, crop, notes and pixel probes in the same native scene. '
-            'No pixels are baked or exported; unsupported tracks refuse. '
-            'Disable before media delivery.')
-        preview_track.addWidget(self.stabilize_view_cb)
-        self.artist_points_cb = QtWidgets.QCheckBox('Place points by hand')
-        self.artist_points_cb.setChecked(self.settings.get_bool('tracking/place_points', True))
-        self.artist_points_cb.setToolTip(
-            'Drag the numbered handles onto distinct, high-contrast details. '
-            'Turn this off to let the tracker pick its own image features.')
-        point_row = QtWidgets.QHBoxLayout()
-        point_row.addWidget(self.artist_points_cb, 1)
-        self.reset_artist_points_btn = QtWidgets.QPushButton('Reset Points')
-        self.reset_artist_points_btn.setToolTip('Reposition the numbered points inside the crop.')
-        self.reset_artist_points_btn.setProperty('role', 'utility')
-        point_row.addWidget(self.reset_artist_points_btn)
-        track_options.addLayout(point_row)
-        self.reference_point_cb = QtWidgets.QCheckBox('Use reference point')
-        self.reference_point_cb.setToolTip(
-            'Show a reference point inside the crop. Drag it onto the detail '
-            'to follow; tracking locks onto the area around it and the crop '
-            'moves with it.')
-        track_options.addWidget(self.reference_point_cb)
-        self.show_track_points_cb = QtWidgets.QCheckBox('Show Tracking Points')
-        self.show_track_points_cb.setChecked(
-            self.settings.get_bool('tracking/show_points', True))
-        self.show_track_points_cb.setToolTip(
-            'Preview only. Green: accepted optical-flow points. Amber: detected reference points. '
-            'Lost or manually corrected frames have no measured points.')
-        preview_track.addWidget(self.show_track_points_cb)
-        self.tracking_lbl = QtWidgets.QLabel('No track yet')
-        self.tracking_lbl.setWordWrap(True)
-        self.tracking_lbl.setProperty('dim', True)
-        track_footer.insertWidget(0, self.tracking_lbl)
-        self.tracking_unavailable_hint = hint(
-            'Crop tracking requires OpenCV (cv2) and NumPy in Maya Python. '
-            'Install those modules to enable optical-flow tracking.')
-        tracker.addWidget(self.tracking_unavailable_hint)
-        self.tracking_unavailable_hint.setVisible(not self._tracking_available)
-        if not self._tracking_available:
-            self.track_btn.setEnabled(False)
-            self.clear_track_btn.setEnabled(False)
-            self.tracking_mode.setEnabled(False)
-            self.reference_point_cb.setEnabled(False)
-            self.artist_points_cb.setEnabled(False)
-            self.reset_artist_points_btn.setEnabled(False)
-            self.show_track_points_cb.setEnabled(False)
-            self.tracking_lbl.setText('Tracking unavailable')
-        self.tracking_mode.setToolTip(
-            self.tracking_mode.toolTip() +
-            ' Create a crop, move to its first frame, then track forward.')
-        track_page.addStretch(1)
-
-        review_page = page('review')
-        view_box = section(review_page, 'Image')
-        zoom_row = QtWidgets.QHBoxLayout()
-        self.zoom_out_btn = QtWidgets.QPushButton('−')
-        self.zoom_out_btn.setAccessibleName('Zoom out')
-        self.fit_btn = QtWidgets.QPushButton('Fit to View')
-        self.zoom_in_btn = QtWidgets.QPushButton('+')
-        self.zoom_in_btn.setAccessibleName('Zoom in')
-        self.fit_btn.setToolTip('Fit the image to the viewer (F)')
-        zoom_row.addWidget(self.zoom_out_btn)
-        zoom_row.addWidget(self.fit_btn)
-        zoom_row.addWidget(self.zoom_in_btn)
-        view_box.addLayout(zoom_row)
-        self.review_flip_h = QtWidgets.QCheckBox('Flip horizontally')
-        self.review_flip_v = QtWidgets.QCheckBox('Flip vertically')
-        overlays = view_box
-        self.composition_combo = QtWidgets.QComboBox()
-        for value, label in (('off', 'Off'), ('thirds', 'Rule of thirds'),
-                             ('golden', 'Golden ratio'), ('diagonal', 'Diagonals'),
-                             ('center', 'Center cross'), ('safe', 'Safe areas')):
-            self.composition_combo.addItem(label, value)
-        self.composition_combo.setToolTip('Framing guides drawn over the image')
-        sidebar_field(overlays, 'Composition', self.composition_combo)
-        self.review_thumbs_check = QtWidgets.QCheckBox('Thumbnail timeline')
-        self.review_wave_check = QtWidgets.QCheckBox('Audio waveform')
-        overlays.addWidget(self.review_flip_h)
-        overlays.addWidget(self.review_flip_v)
-        sidebar.rule(review_page)
-        timeline_options = section(review_page, 'Timeline')
-        timeline_options.addWidget(self.review_thumbs_check)
-        timeline_options.addWidget(self.review_wave_check)
-        review_page.addStretch(1)
-
-        export_page = page('export')
-        range_box = sidebar.action_bar('export')
-        self.export_range_lbl = QtWidgets.QLabel('No media loaded')
-        self.export_range_lbl.setWordWrap(True)
-        range_box.addWidget(self.export_range_lbl)
-        self.export_btn = QtWidgets.QPushButton('Export Media…')
-        self.export_btn.setIcon(self._icon('export'))
-        self.export_btn.setProperty('role', 'primary')
-        self.export_btn.setMinimumHeight(30)
-        range_box.addWidget(self.export_btn)
-        self.export_cancel_btn = QtWidgets.QPushButton('Cancel Export')
-        self.export_cancel_btn.setEnabled(False)
-        self.export_cancel_btn.hide()
-        self.export_cancel_btn.clicked.connect(self._cancel_direct_export)
-        range_box.addWidget(self.export_cancel_btn)
-        output = section(export_page, 'Video format')
-        resolution = QtWidgets.QHBoxLayout()
-        self.out_w_le = QtWidgets.QLineEdit()
-        self.out_h_le = QtWidgets.QLineEdit()
-        size_validator = QtGui.QIntValidator(2, 32768, self)
-        self.out_w_le.setValidator(size_validator)
-        self.out_h_le.setValidator(size_validator)
-        self.out_w_le.setPlaceholderText('Width')
-        self.out_h_le.setPlaceholderText('Height')
-        resolution.addWidget(self.out_w_le)
-        resolution.addWidget(QtWidgets.QLabel('×'))
-        resolution.addWidget(self.out_h_le)
-        sidebar_field(output, 'Size', resolution, label_width=46,
-                      buddy=self.out_w_le)
-        self.fps_combo = QtWidgets.QComboBox()
-        self.fps_combo.addItem('24 fps', '24')
-        self.fps_combo.addItem('Source frame rate', 'source')
-        sidebar_field(output, 'Rate', self.fps_combo, label_width=46)
-        export_page.addStretch(1)
+        self._sidebar_panels = build_panels(
+            sidebar, self._icon, self.settings, tracking_available=self._tracking_available)
+        expose_controls(self, self._sidebar_panels)
 
         # ShotGrid lives in its own scrollable panel widget rather than the
         # shared page() scaffold, so the browser/notes manage their own layout.
@@ -1369,16 +893,6 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.settings.remove('shotgrid/remember')
         self.tool_stack.addWidget(sg_scroll)
         self._tool_pages['shotgrid'] = sg_scroll
-
-        # Importance hierarchy: primary actions (Import, Blank Here, Track
-        # Forward, Export) stay prominent; these secondary/utility actions are
-        # demoted to the quiet, compact "utility" tier so they stop competing
-        # with the main action in each pane.
-        for button in (self.media_prev_marker_btn, self.media_next_marker_btn,
-                       self.clear_crop_btn, self.delete_selected_btn,
-                       self.clear_track_btn, self.zoom_out_btn, self.fit_btn,
-                       self.zoom_in_btn):
-            button.setProperty('role', 'utility')
 
         return side
 
@@ -1658,6 +1172,22 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.reference_point_cb.toggled.connect(self._set_reference_point_enabled)
             self.surface.anchorChanged.connect(self._on_anchor_moved)
 
+        self.playlist_panel.compositionChanged.connect(
+            self._on_composition_changed)
+        self.playlist_panel.comparisonParametersChanged.connect(
+            self._on_comparison_parameters_changed)
+        self.playlist_panel.sourcesChanged.connect(
+            lambda _ids: self._schedule_scene_state_save())
+        self.playlist_panel.relinkRequested.connect(self._relink_source)
+        self.playlist_panel.activateRequested.connect(self._activate_source)
+        self.playlist_panel.roleRequested.connect(self._switch_source_role)
+        self.draw_color_menu.aboutToShow.connect(self._ensure_draw_color_picker)
+        self.export_cancel_btn.clicked.connect(self._cancel_direct_export)
+        self._export_queue.started.connect(self._on_export_started)
+        self._export_queue.progress.connect(lambda value: self._task_update('export', value))
+        self._export_queue.completed.connect(self._on_export_complete)
+        self._export_queue.failed.connect(self._on_export_failed)
+
         self.media_import_btn.clicked.connect(self._choose_media)
         self.media_prev_marker_btn.clicked.connect(self._previous_frame_marker)
         self.media_next_marker_btn.clicked.connect(self._next_frame_marker)
@@ -1666,16 +1196,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.crop_overlay_check.toggled.connect(self.act_crop.setChecked)
         self.act_crop.toggled.connect(self.crop_overlay_check.setChecked)
 
-        for mode, button in (
-                ('select', self.select_mode_btn),
-                ('brush', self.brush_mode_btn),
-                ('eraser', self.eraser_mode_btn),
-                ('rectangle', self.rect_mode_btn),
-                ('ellipse', self.ellipse_mode_btn),
-                ('arrow', self.arrow_mode_btn),
-                ('text', self.text_mode_btn)):
+        for name, button in self._draw_mode_buttons.items():
             button.toggled.connect(
-                lambda checked, name=mode: checked and self._set_draw_mode(name))
+                lambda checked, mode=name: checked and self._set_draw_mode(mode))
         for swatch in self.draw_swatches:
             swatch.clicked.connect(
                 lambda _checked=False, button=swatch:
@@ -1695,10 +1218,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.delete_all_notes_btn.clicked.connect(self._delete_all_notes)
         self.prev_drawing_btn.clicked.connect(lambda: self._step_drawing(-1))
         self.next_drawing_btn.clicked.connect(lambda: self._step_drawing(1))
-        for control in (self.onion_enable, self.onion_falloff, self.onion_tint):
-            control.toggled.connect(self._update_onion_skin)
-        for control in (self.onion_before, self.onion_after, self.onion_opacity):
-            control.valueChanged.connect(self._update_onion_skin)
+        for _, control, default in self._onion_controls():
+            signal = control.toggled if isinstance(default, bool) else control.valueChanged
+            signal.connect(self._update_onion_skin)
         self.import_notes_btn.clicked.connect(self._import_notes)
         self.export_notes_btn.clicked.connect(self._export_notes)
         self.surface.drawingChanged.connect(self._on_drawing_changed)
@@ -1712,14 +1234,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.composition_combo.currentIndexChanged.connect(
             lambda *_: self.settings.set(
                 'view/composition', self.composition_combo.currentData()))
-        self.review_thumbs_check.toggled.connect(self.act_thumbs.setChecked)
-        self.act_thumbs.toggled.connect(self.review_thumbs_check.setChecked)
-        self.review_wave_check.toggled.connect(self.act_wave.setChecked)
-        self.act_wave.toggled.connect(self.review_wave_check.setChecked)
-        self.review_flip_h.toggled.connect(self.act_flip_h.setChecked)
-        self.act_flip_h.toggled.connect(self.review_flip_h.setChecked)
-        self.review_flip_v.toggled.connect(self.act_flip_v.setChecked)
-        self.act_flip_v.toggled.connect(self.review_flip_v.setChecked)
+        for control, action in (
+                (self.review_thumbs_check, self.act_thumbs), (self.review_wave_check, self.act_wave),
+                (self.review_flip_h, self.act_flip_h), (self.review_flip_v, self.act_flip_v)):
+            control.toggled.connect(action.setChecked)
+            action.toggled.connect(control.setChecked)
         self.tracking_mode.currentIndexChanged.connect(
             self._tracking_mode_changed)
         self.fit_btn.clicked.connect(self.surface.fit_view)
@@ -1821,7 +1340,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 dialog.reject()
 
         buttons.clicked.connect(on_click)
-        accepted = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
+        accepted = exec_modal(dialog)
         if accepted:
             self._playblast_current_shot()
 
@@ -1957,7 +1476,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             dialog.setWindowTitle('Sequencer playblast results')
             dialog.setText('{} shot(s) could not be rendered.'.format(len(failures)))
             dialog.setDetailedText('\n'.join(failures))
-            dialog.exec_()
+            exec_modal(dialog)
         self._schedule_scene_state_save()
 
     def _set_reference(self):
@@ -2641,9 +2160,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._clear_tracking(update=False)
         self.surface.set_stabilization_offset(None)
         self._stabilization_plan = None
-        self.stabilize_view_cb.blockSignals(True)
-        self.stabilize_view_cb.setChecked(False)
-        self.stabilize_view_cb.blockSignals(False)
+        with quiet_signals(self.stabilize_view_cb):
+            self.stabilize_view_cb.setChecked(False)
         self._lane_timer.stop()
         self._needs_open_lanes = True
         self.waveform_job.cancel()
@@ -2659,9 +2177,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.timeline.set_markers(())
 
         for act in (self.act_flip_h, self.act_flip_v):
-            act.blockSignals(True)
-            act.setChecked(False)
-            act.blockSignals(False)
+            with quiet_signals(act):
+                act.setChecked(False)
         self.review_flip_h.setChecked(False)
         self.review_flip_v.setChecked(False)
         self.surface.set_flip(False, False)
@@ -2709,10 +2226,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.timeline.set_range(0, info.frame_count - 1)
         self.timeline.set_frame(0)
         for spin, value in ((self.in_spin, 0), (self.out_spin, info.frame_count - 1)):
-            spin.blockSignals(True)
-            spin.setRange(0, info.frame_count - 1)
-            spin.setValue(value)
-            spin.blockSignals(False)
+            with quiet_signals(spin):
+                spin.setRange(0, info.frame_count - 1)
+                spin.setValue(value)
         self.export_range_lbl.setText(
             'Frames 0 to {}  ·  {} frames'.format(
                 info.frame_count - 1, info.frame_count))
@@ -2847,10 +2363,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                      self._composition is None)
         mode = (getattr(info, 'missing_policy', 'skip') if available else 'skip')
         for name, act in self.missing_actions.items():
-            act.blockSignals(True)
-            act.setChecked(name == mode)
-            act.setEnabled(available)
-            act.blockSignals(False)
+            with quiet_signals(act):
+                act.setChecked(name == mode)
+                act.setEnabled(available)
 
     def _set_missing_frame_policy(self, policy):
         """Rebuild one source's frame map, retaining notes and source identity.
@@ -3011,22 +2526,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 host['maya'] = 'unavailable'
         report = report_json(session=self.session_controller.session,
                              player=self.player, host=host)
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('FrameReviewer Capabilities / Support')
-        dialog.resize(680, 560)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        details = QtWidgets.QPlainTextEdit()
-        details.setReadOnly(True)
-        details.setPlainText(report)
-        layout.addWidget(details)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
-        copy_button = buttons.addButton('Copy Redacted Report',
-                                        QtWidgets.QDialogButtonBox.ActionRole)
-        copy_button.clicked.connect(
-            lambda: QtWidgets.QApplication.clipboard().setText(report))
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.exec_()
+        show_text_report(self, 'FrameReviewer Capabilities / Support', report,
+                         (680, 560), 'Copy Redacted Report')
 
     def _show_playback_diagnostics(self):
         player = self.player
@@ -3057,21 +2558,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 'missing_frame_policy': getattr(self.info, 'missing_policy', 'skip'),
                 'missing_frame_count': getattr(self.info, 'missing_frame_count', 0),
             }
-        dialog = QtWidgets.QDialog(self)
-        dialog.setWindowTitle('Playback Diagnostics')
-        dialog.resize(560, 420)
-        layout = QtWidgets.QVBoxLayout(dialog)
-        text = QtWidgets.QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setPlainText(json.dumps(snapshot, indent=2, sort_keys=True))
-        layout.addWidget(text, 1)
-        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Close)
-        copy_btn = buttons.addButton('Copy', QtWidgets.QDialogButtonBox.ActionRole)
-        copy_btn.clicked.connect(
-            lambda: QtWidgets.QApplication.clipboard().setText(text.toPlainText()))
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
-        dialog.exec_() if hasattr(dialog, 'exec_') else dialog.exec()
+        show_text_report(self, 'Playback Diagnostics',
+                         json.dumps(snapshot, indent=2, sort_keys=True), (560, 420))
 
     def _maya_frame(self):
         if cmds is None:
@@ -3093,9 +2581,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         maya_frame = self._maya_frame()
         if maya_frame is None or self.info is None:
-            self.sync_btn.blockSignals(True)
-            self.sync_btn.setChecked(False)
-            self.sync_btn.blockSignals(False)
+            with quiet_signals(self.sync_btn):
+                self.sync_btn.setChecked(False)
             self.status_lbl.setText('Maya timeline sync is unavailable.')
             return
         # This value never changes until Sync is toggled off and on again.
@@ -3197,14 +2684,9 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         last = self.player.frame_count - 1
         start = int(utils.clamp(in_frame, 0, last))
         end = int(utils.clamp(out_frame, start, last))
-        self.in_spin.blockSignals(True)
-        self.out_spin.blockSignals(True)
-        try:
+        with quiet_signals(self.in_spin, self.out_spin):
             self.in_spin.setValue(start)
             self.out_spin.setValue(end)
-        finally:
-            self.in_spin.blockSignals(False)
-            self.out_spin.blockSignals(False)
         self._range_changed()
         self._commit_range_undo()
         self._schedule_scene_state_save()
@@ -3256,9 +2738,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if self.speed_combo.currentData() != value:
             index = self.speed_combo.findData(value)
             if index >= 0:
-                self.speed_combo.blockSignals(True)
-                self.speed_combo.setCurrentIndex(index)
-                self.speed_combo.blockSignals(False)
+                with quiet_signals(self.speed_combo):
+                    self.speed_combo.setCurrentIndex(index)
         act = self.speed_actions.get(value)
         if act is not None and not act.isChecked():
             act.setChecked(True)
@@ -3442,10 +2923,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         menu.addAction('Zoom In', lambda: self.timeline.zoom_by(1.6))
         menu.addAction('Zoom Out', lambda: self.timeline.zoom_by(1.0 / 1.6))
         global_position = self.timeline.mapToGlobal(position)
-        if hasattr(menu, 'exec'):
-            menu.exec(global_position)
-        else:
-            menu.exec_(global_position)
+        exec_modal(menu, global_position)
 
     # ------------------------------------------------------- view toggles
     def _show_tool(self, name):
@@ -3462,28 +2940,16 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         elif name == 'track':
             self._verify_tracking()
         self.tool_stack.setCurrentWidget(page)
-        titles = {
-            'media': ('Media', '', 'V'),
-            'playlist': ('Playlist', '', 'P'),
-            'crop': ('Crop', '', 'C'),
-            'draw': ('Notes', '', 'D'),
-            'track': ('Track', '', 'T'),
-            'review': ('Review', '', 'R'),
-            'export': ('Export', '', 'X'),
-            'shotgrid': ('Flow / ShotGrid', '', 'G'),
-        }
-        title, subtitle, shortcut = titles.get(name, (name.title(), '', ''))
-        self.tool_title.setText(title)
-        self.tool_subtitle.setText(subtitle)
-        self.tool_subtitle.setVisible(bool(subtitle))
+        spec = TOOLS_BY_KEY[name]
+        self.tool_title.setText(spec.title)
+        self.tool_subtitle.hide()
         self.tool_header_icon.setPixmap(self._icon(name).pixmap(21, 21))
-        self.tool_shortcut_hint.setText(shortcut)
-        self.tool_shortcut_hint.setVisible(bool(shortcut))
+        self.tool_shortcut_hint.setText(spec.shortcut)
+        self.tool_shortcut_hint.setVisible(bool(spec.shortcut))
         button = self._tool_buttons.get(name)
         if button is not None:
             button.setChecked(True)
-        self.surface.set_tool('draw' if name == 'draw' else
-                              'crop' if name in ('crop', 'track') else 'select')
+        self.surface.set_tool(spec.mode)
         self.act_side.setChecked(True)
         self._refresh_artist_tracking_points()
         if name == 'crop':
@@ -3537,9 +3003,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             'QToolButton { background:%s; border:1px solid %s; '
             'border-radius:3px; }' % (color.name(), style.SWATCH_BORDER))
         if self.draw_color_picker is not None and self.draw_color_picker.currentColor() != color:
-            self.draw_color_picker.blockSignals(True)
-            self.draw_color_picker.setCurrentColor(color)
-            self.draw_color_picker.blockSignals(False)
+            with quiet_signals(self.draw_color_picker):
+                self.draw_color_picker.setCurrentColor(color)
         self.settings.set('draw/color', color.name())
 
     def _update_brush_style(self, *args):
@@ -3567,14 +3032,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self.draw_tip_title.setText(spec.settings_title)
         self.draw_width_caption.setText(spec.size_label)
         maximum = spec.max_size
-        self.draw_width.blockSignals(True)
-        self.draw_width_slider.blockSignals(True)
-        self.draw_width.setRange(1, maximum)
-        self.draw_width_slider.setRange(1, maximum)
-        self.draw_width.setValue(self._draw_tool_sizes.get(mode, 3))
-        self.draw_width_slider.setValue(self._draw_tool_sizes.get(mode, 3))
-        self.draw_width_slider.blockSignals(False)
-        self.draw_width.blockSignals(False)
+        with quiet_signals(self.draw_width, self.draw_width_slider):
+            for control in (self.draw_width, self.draw_width_slider):
+                control.setRange(1, maximum)
+                control.setValue(self._draw_tool_sizes.get(mode, 3))
         is_select = mode == 'select'
         self.draw_settings_stack.setCurrentIndex(0 if is_select else 1)
         self.draw_color_panel.setEnabled(mode != 'eraser')
@@ -3646,27 +3107,22 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _toggle_onion(self, enabled):
         self.onion_enable.setChecked(bool(enabled))
 
+    def _onion_controls(self):
+        """One mapping for restoring, wiring and saving playback overlays."""
+        return (('enabled', self.onion_enable, False), ('before', self.onion_before, 2),
+                ('after', self.onion_after, 2), ('opacity', self.onion_opacity, 35),
+                ('falloff', self.onion_falloff, True), ('tint', self.onion_tint, True))
+
     def _update_onion_skin(self, *_):
-        value = self.onion_opacity.value()
-        self.onion_opacity_label.setText('{}%'.format(value))
-        self.act_onion.blockSignals(True)
-        self.act_onion.setChecked(self.onion_enable.isChecked())
-        self.act_onion.blockSignals(False)
-        self.surface.set_onion_skin(
-            enabled=self.onion_enable.isChecked(),
-            before=self.onion_before.value(),
-            after=self.onion_after.value(),
-            opacity=value / 100.0,
-            falloff=self.onion_falloff.isChecked(),
-            tint=self.onion_tint.isChecked())
-        for key, setting in (
-                ('enabled', self.onion_enable.isChecked()),
-                ('before', self.onion_before.value()),
-                ('after', self.onion_after.value()),
-                ('opacity', value),
-                ('falloff', self.onion_falloff.isChecked()),
-                ('tint', self.onion_tint.isChecked())):
-            self.settings.set('onion/' + key, setting)
+        values = {name: control.isChecked() if isinstance(default, bool) else control.value()
+                  for name, control, default in self._onion_controls()}
+        opacity = values['opacity']
+        self.onion_opacity_label.setText('{}%'.format(opacity))
+        with quiet_signals(self.act_onion):
+            self.act_onion.setChecked(values['enabled'])
+        self.surface.set_onion_skin(**dict(values, opacity=opacity / 100.0))
+        for name, value in values.items():
+            self.settings.set('onion/' + name, value)
 
     def _notes_directory(self):
         if self.info is not None and self.info.path:
@@ -3677,19 +3133,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """Load a notes JSON onto the current source, keyed by source frame."""
         if self.info is None or self._composition is not None:
             raise ValueError('Open a single review source before importing notes.')
-        mapping = self.info.frame_mapping()
-        source, notes = note_serialization.parse_notes(payload)
-        by_source = source.get('start_frame') is not None
-        drawings = {}
-        for note in notes:
-            frame = int(note['frame'])
-            if by_source and note.get('source_frame') is not None:
-                try:
-                    frame = mapping.source_to_display(int(note['source_frame']))
-                except (KeyError, ValueError, IndexError):
-                    continue
-            if 0 <= frame < self.info.frame_count:
-                drawings.setdefault(frame, []).extend(note.get('strokes') or [])
+        drawings = review_io.drawings_for_media(payload, self.info)
         self.surface.set_drawing_data(drawings, replace=replace)
         self._capture_current_review()
         self._reset_undo()
@@ -3711,12 +3155,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         if not path.lower().endswith('.json'):
             path += '.json'
-        source = {}
-        if self.info is not None:
-            source = {'path': self.info.path, 'width': self.info.width,
-                      'height': self.info.height, 'frame_count': self.info.frame_count,
-                      'fps': self.info.fps,
-                      'start_frame': int(self.info.frame_mapping().first_source)}
+        source = review_io.source_metadata(self.info)
         try:
             note_serialization.write_payload(
                 path, note_serialization.build_payload(drawings, source))
@@ -3734,18 +3173,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         try:
             payload = note_serialization.read_payload(path)
             source, drawings = note_serialization.parse_payload(payload)
-            if (not isinstance(source, dict) or
-                    not isinstance(source.get('path'), str) or
-                    not source['path'].strip()):
-                raise ValueError('The notes file has no source media path.')
-            original = os.path.expanduser(os.path.expandvars(source['path']))
-            folder = os.path.dirname(os.path.abspath(path))
-            paths = ([os.path.join(folder, original)] if not os.path.isabs(original) else [])
-            paths += [self.source_resolver.mapper.map_existing(original), original,
-                      os.path.join(folder, os.path.basename(original))]
-            media = next((candidate for candidate in paths if os.path.isfile(candidate)), None)
-            if media is None:
-                raise IOError('Source media missing: ' + source['path'])
+            media = review_io.find_source_media(path, source, self.source_resolver.mapper.map_existing)
             info = ffmpegtools.probe(self.ffprobe, QtGui.QImageReader, media)
         except (IOError, OSError, TypeError, ValueError, KeyError, OverflowError) as exc:
             QtWidgets.QMessageBox.critical(self, 'Open notes failed', str(exc))
@@ -4244,9 +3672,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 not 0 <= dense_frame < self.info.frame_count):
             self.surface.set_stabilization_offset(None)
             self._stabilization_plan = None
-            self.stabilize_view_cb.blockSignals(True)
-            self.stabilize_view_cb.setChecked(False)
-            self.stabilize_view_cb.blockSignals(False)
+            with quiet_signals(self.stabilize_view_cb):
+                self.stabilize_view_cb.setChecked(False)
             return
         label = self.info.frame_mapping().display_to_source(dense_frame)
         if label not in plan.source_frames:
@@ -4288,18 +3715,16 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             if plan is None:
                 # Restore checkbox to the last real accepted state without
                 # changing review, stopping playback or generating autosave.
-                self.stabilize_view_cb.blockSignals(True)
-                self.stabilize_view_cb.setChecked(False)
-                self.stabilize_view_cb.blockSignals(False)
+                with quiet_signals(self.stabilize_view_cb):
+                    self.stabilize_view_cb.setChecked(False)
                 self.status_lbl.setText('Stabilization preview refused: {}'.format(reason))
                 return False
             if self._stabilization_plan is not None and \
                     self._stabilization_plan.source_frames == plan.source_frames:
                 return False
             self._stabilization_plan = plan
-            self.stabilize_view_cb.blockSignals(True)
-            self.stabilize_view_cb.setChecked(True)
-            self.stabilize_view_cb.blockSignals(False)
+            with quiet_signals(self.stabilize_view_cb):
+                self.stabilize_view_cb.setChecked(True)
             self._apply_stabilization_frame(self.player.current_frame)
             self.status_lbl.setText(
                 'Stabilization preview active for {} verified source frames; '
@@ -4311,9 +3736,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             was_active = self._stabilization_plan is not None
             self._stabilization_plan = None
             self.surface.set_stabilization_offset(None)
-            self.stabilize_view_cb.blockSignals(True)
-            self.stabilize_view_cb.setChecked(False)
-            self.stabilize_view_cb.blockSignals(False)
+            with quiet_signals(self.stabilize_view_cb):
+                self.stabilize_view_cb.setChecked(False)
             if not was_active:
                 return False
             state = None
@@ -4363,14 +3787,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self.tracking_lbl.setText('Saved track unavailable')
             self.tracking_lbl.setToolTip(str(exc))
             return False
-        old = self.tracking_mode.blockSignals(True)
-        try:
+        with quiet_signals(self.tracking_mode):
             index = self.tracking_mode.findData(data['mode'])
             if index < 0:
                 return False
             self.tracking_mode.setCurrentIndex(index)
-        finally:
-            self.tracking_mode.blockSignals(old)
         self.tracked_centers = data['centers']
         self.tracked_quads = data['quads']
         self.tracked_quality = data.get('quality', {})
@@ -4492,13 +3913,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         center = self._nearest_center(index)
         if center is None:
             return None
-        base_w, base_h = self.tracking_base_size or self.tracking_size or (1, 1)
-        w, h = self.tracking_size or (base_w, base_h)
-        sx = w / float(max(1, base_w))
-        sy = h / float(max(1, base_h))
-        return [(center[0] + (x - center[0]) * sx + self.tracking_offset.x(),
-                 center[1] + (y - center[1]) * sy + self.tracking_offset.y())
-                for x, y in quad]
+        base = self.tracking_base_size or self.tracking_size or (1, 1)
+        return tracking_geometry.moved_quad(
+            quad, center, self.tracking_size or base, base,
+            (self.tracking_offset.x(), self.tracking_offset.y()))
 
     def _update_tracking_overlay(self):
         self._update_tracking_feature_points()
@@ -4647,24 +4065,19 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         if center is None:
             self._update_tracking_feature_points()
             return
-        w, h = self.tracking_size or (fallback[2], fallback[3])
+        bounds = self.info.width, self.info.height
         quad = (self._transformed_quad(self.player.current_frame)
                 if self.tracking_mode.currentData() != 1 else None)
         if quad:
-            cx = (min(p[0] for p in quad) + max(p[0] for p in quad)) / 2.0
-            cy = (min(p[1] for p in quad) + max(p[1] for p in quad)) / 2.0
-            w = int(utils.clamp(round(max(p[0] for p in quad) -
-                                        min(p[0] for p in quad)), 2, self.info.width))
-            h = int(utils.clamp(round(max(p[1] for p in quad) -
-                                        min(p[1] for p in quad)), 2, self.info.height))
+            crop = tracking_geometry.quad_crop(quad, bounds)
         else:
-            cx = center[0] + self.tracking_offset.x()
-            cy = center[1] + self.tracking_offset.y()
-        x = int(utils.clamp(round(cx - w / 2.0), 0, self.info.width - w))
-        y = int(utils.clamp(round(cy - h / 2.0), 0, self.info.height - h))
+            cx, cy = center
+            crop = tracking_geometry.centered_crop(
+                (cx + self.tracking_offset.x(), cy + self.tracking_offset.y()),
+                self.tracking_size or fallback[2:], bounds)
         self._applying_tracked = True
         try:
-            self.surface.set_crop((x, y, w, h), follow_anchor=True)
+            self.surface.set_crop(crop, follow_anchor=True)
         finally:
             self._applying_tracked = False
         self._update_tracking_overlay()
@@ -4675,18 +4088,11 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
     def _artist_flip(self, points, flips=None):
         if flips is None:
             flips = self.act_flip_h.isChecked(), self.act_flip_v.isChecked()
-        h, v = flips
-        return tuple((self.info.width - 1 - float(x) if h else float(x),
-                      self.info.height - 1 - float(y) if v else float(y)) for x, y in points)
+        return tracking_geometry.mirror_points(points, (self.info.width, self.info.height), flips)
 
     def _default_artist_points(self, mode):
-        fractions = {1: ((.5, .5),), 2: ((.25, .5), (.75, .5)),
-                     3: ((.24, .24), (.76, .24), (.5, .76)),
-                     4: ((.24, .24), (.76, .24), (.76, .76), (.24, .76))}
-        x, y, w, h = self.surface.crop() or (0, 0, self.info.width, self.info.height)
-        return tuple((min(self.info.width - 1, x + fx * max(0, w - 1)),
-                      min(self.info.height - 1, y + fy * max(0, h - 1)))
-                     for fx, fy in fractions[mode])
+        return tracking_geometry.artist_seed_points(
+            mode, self.surface.crop(), (self.info.width, self.info.height))
 
     def _current_artist_points(self):
         mode = self._artist_tracking_mode()
@@ -5033,7 +4439,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         from ..exporting.spec import build_specs
         directory = media_export_directory(cmds, self.info.path)
         dialog = ExportOptionsDialog(self, self.info.path, directory)
-        result = dialog.exec() if hasattr(dialog, 'exec') else dialog.exec_()
+        result = exec_modal(dialog)
         if result != QtWidgets.QDialog.Accepted:
             return
         try:
@@ -5044,101 +4450,65 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             return
         self._start_direct_exports(specs)
 
+    @property
+    def _export_job(self):
+        """Compatibility handle used by Maya shutdown and development runners."""
+        return self._export_queue.job
+
     def _start_direct_exports(self, specs):
-        self._direct_export_pending = list(specs)
-        self._direct_export_done = []
-        self._direct_export_failed = False
-        self._direct_export_error = None
-        self._direct_export_cancelled = False
+        from ..exporting import ExportJob
+
+        info = self.info
+        renderer = None
+        files = info.sequence_files
+        if isinstance(self.player.cache, CompositeCache):
+            renderer, files = self.player.cache.render, []
         self.player.pause()
         self.export_cancel_btn.show()
         self.export_cancel_btn.setEnabled(True)
-        self._start_next_direct_export()
 
-    def _start_next_direct_export(self):
-        if not self._direct_export_pending:
-            self._export_job = None
-            self._task_end('export')
-            self._set_enabled(True)
-            self.export_cancel_btn.setEnabled(False)
-            self.export_cancel_btn.hide()
-            if not self._direct_export_failed:
-                folders = list(dict.fromkeys(
-                    os.path.dirname(path) for path in self._direct_export_done))
-                links = ['<a href="{}" style="color:{}">{}</a>'.format(
-                    QtCore.QUrl.fromLocalFile(os.path.abspath(p)).toString(),
-                    style.ACCENT_HI, html.escape(os.path.basename(p) or p)) for p in folders]
-                self.status_lbl.setText('Export complete. Open: ' + ' | '.join(links))
-            return
-        spec = self._direct_export_pending.pop(0)
+        def create_job(spec):
+            return ExportJob(
+                self.ffmpeg, info.path, files, info.width, info.height,
+                spec.to_context(), frame_renderer=renderer,
+                parent=QtCore.QCoreApplication.instance())
+
+        self._export_queue.start(specs, create_job)
+
+    def _on_export_started(self, index, total, path):
         self._set_enabled(False)
-        index = len(self._direct_export_done) + 1
-        total = index + len(self._direct_export_pending)
         label = 'Exporting' if total == 1 else 'Exporting {}/{}'.format(index, total)
         self._task_begin('export', label)
-        self.status_lbl.setText('Exporting {}…'.format(html.escape(os.path.basename(spec.path))))
-        renderer = None
-        files = self.info.sequence_files
-        if isinstance(self.player.cache, CompositeCache):
-            renderer, files = self.player.cache.render, []
-        self._direct_export_error = None
-        try:
-            from ..exporting import ExportJob
-            job = ExportJob(self.ffmpeg, self.info.path, files,
-                            self.info.width, self.info.height, spec.to_context(),
-                            frame_renderer=renderer,
-                            parent=QtCore.QCoreApplication.instance())
-            job.progress.connect(lambda v: self._task_update('export', v))
-            job.error.connect(self._on_direct_export_job_error)
-            job.finished.connect(
-                lambda path=spec.path: self._on_direct_export_finished(path))
-            job.finished.connect(job.deleteLater)
-            self._export_job = job
-            job.start()
-        except Exception as exc:
-            self._on_direct_export_error(str(exc))
+        self.status_lbl.setText('Exporting {}…'.format(html.escape(os.path.basename(path))))
 
-    def _on_direct_export_job_error(self, message):
-        self._direct_export_error = str(message)
-
-    def _on_direct_export_finished(self, path):
-        self._export_job = None
-        if self._closed:
-            return
-        if self._direct_export_error:
-            self._on_direct_export_error(self._direct_export_error)
-            return
-        self._direct_export_done.append(path)
-        self._start_next_direct_export()
-
-    def _on_direct_export_error(self, message):
-        self._direct_export_failed = True
-        self._direct_export_pending = []
-        self._export_job = None
+    def _reset_export_controls(self):
         self._task_end('export')
         self._set_enabled(True)
         self.export_cancel_btn.setEnabled(False)
         self.export_cancel_btn.hide()
-        if self._direct_export_cancelled or str(message).lower() == 'export cancelled':
+
+    def _on_export_complete(self, paths):
+        self._reset_export_controls()
+        folders = dict.fromkeys(os.path.dirname(path) for path in paths)
+        links = ['<a href="{}" style="color:{}">{}</a>'.format(
+            QtCore.QUrl.fromLocalFile(os.path.abspath(p)).toString(),
+            style.ACCENT_HI, html.escape(os.path.basename(p) or p)) for p in folders]
+        self.status_lbl.setText('Export complete. Open: ' + ' | '.join(links))
+
+    def _on_export_failed(self, message, completed, cancelled):
+        self._reset_export_controls()
+        if cancelled:
             self.status_lbl.setText('Export cancelled.')
             return
-        completed = len(self._direct_export_done)
-        suffix = (' {} output(s) completed before the failure.'.format(completed)
+        suffix = (' {} output(s) completed before the failure.'.format(len(completed))
                   if completed else '')
-        self.status_lbl.setText(
-            'Export failed: ' + html.escape(str(message)) + suffix)
-        QtWidgets.QMessageBox.critical(
-            self, 'Export failed', str(message) + suffix)
+        self.status_lbl.setText('Export failed: ' + html.escape(message) + suffix)
+        QtWidgets.QMessageBox.critical(self, 'Export failed', message + suffix)
 
     def _cancel_direct_export(self):
-        job = self._export_job
-        if job is None:
-            return
-        self._direct_export_cancelled = True
-        self._direct_export_pending = []
-        self.export_cancel_btn.setEnabled(False)
-        job.requestInterruption()
-        job.stop_now()
+        if self._export_job is not None:
+            self.export_cancel_btn.setEnabled(False)
+            self._export_queue.cancel()
 
     # ---------------------------------------------------------- lifecycle
     def _about(self):
@@ -5252,21 +4622,12 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 self._shutdown_pending_jobs.append(tracking_job)
                 clean = False
 
-            export_job = self._export_job
-            self._export_job = None
-            if export_job is not None:
-                self._direct_export_pending = []
-                self._direct_export_cancelled = True
-                for signal in (export_job.progress, export_job.result,
-                               export_job.error, export_job.finished):
-                    try:
-                        signal.disconnect()
-                    except (RuntimeError, TypeError):
-                        pass
-                export_job.stop_now()
+            export_job = self._export_queue.detach()
             if not self._stop_thread(export_job, 3500):
                 self._shutdown_pending_jobs.append(export_job)
                 clean = False
+            elif export_job is not None:
+                export_job.deleteLater()
             if getattr(self, 'shotgrid_panel', None) is not None:
                 clean = bool(self.shotgrid_panel.shutdown()) and clean
             clean = bool(self.player.shutdown()) and clean

@@ -8,6 +8,7 @@ import threading
 import time
 
 _MARKER = '.framereviewer-lease'
+_RECOVERY = '.keep-recovery'
 _SIGNATURE = b'FrameReviewer scratch lease v1\n'
 _PRIVATE_KINDS = ('anchors', 'audio', 'export-input')
 _STAGE_KIND = 'export'
@@ -149,7 +150,7 @@ def sweep_scratch(parent=None, *, min_age=None, _scratch_root=None):
         try:
             identity = _checked_dir(path)
             st = os.lstat(path)
-            if st.st_mtime > cutoff:
+            if st.st_mtime > cutoff or os.path.lexists(os.path.join(path, _RECOVERY)):
                 continue
             handle = _lease_file(path, create=False)
         except OSError:
@@ -213,10 +214,18 @@ class ScratchDirectory:
     def lease_fd(self):
         return self._lease.fileno()
 
-    def close(self):
+    def protect(self):
+        """Pin backups which may need recovery if the host exits mid-commit."""
+        with open(os.path.join(self.path, _RECOVERY), 'xb') as marker:
+            marker.write(b'FrameReviewer recovery files; do not prune automatically.\n')
+
+    def close(self, discard=True):
         handle, self._lease = self._lease, None
         if handle is not None:
-            _clear(self.path, self._identity, handle)
+            if discard:
+                _clear(self.path, self._identity, handle)
+            else:
+                handle.close()
 
     def __enter__(self):
         return self.path
