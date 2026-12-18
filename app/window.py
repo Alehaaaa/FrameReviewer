@@ -118,6 +118,10 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         self._shutting_down = False
         self._shutdown_clean = None
         self._shutdown_pending_jobs = []
+        self._maya_workspace_owned = False
+        self._dock_close_timer = QtCore.QTimer(self)
+        self._dock_close_timer.setSingleShot(True)
+        self._dock_close_timer.timeout.connect(self.shutdown)
         self._markers = set()
 
         # The one persisted-state store, created before any widget so their
@@ -614,7 +618,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         file_menu.addSeparator()
         self.act_export = action(file_menu, 'Export Media…', self._export, shortcut='Ctrl+E')
         file_menu.addSeparator()
-        action(file_menu, 'Close FrameReviewer', self.close, shortcut='Ctrl+W')
+        action(file_menu, 'Close FrameReviewer', self._close_viewer, shortcut='Ctrl+W')
 
         edit_menu = bar.addMenu('Edit')
         self.act_undo = action(edit_menu, 'Undo', self._undo_action,
@@ -4658,6 +4662,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         """Idempotently stop every callback, process and worker owned by the UI."""
         if self._shutting_down:
             return False
+        self._dock_close_timer.stop()
         if self._closed:
             if self._shutdown_clean:
                 return True
@@ -4740,15 +4745,26 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
             self._shutting_down = False
         return clean
 
+    def _close_viewer(self):
+        if self._maya_workspace_owned and cmds is not None:
+            cmds.workspaceControl(self._workspace_control, edit=True, close=True)
+        else:
+            self.close()
+
     def closeEvent(self, event):
+        if self._maya_workspace_owned:
+            self.dockCloseEventTriggered()
+            event.accept()
+            return
         if not self.shutdown():
             event.ignore()
             return
         QtWidgets.QDialog.closeEvent(self, event)
 
     def dockCloseEventTriggered(self):
-        """Maya workspace controls do not reliably deliver QWidget.closeEvent."""
-        self.shutdown()
+        """Defer worker cleanup until Maya's native close handler unwinds."""
+        if not self._closed and not self._dock_close_timer.isActive():
+            self._dock_close_timer.start(0)
 
     @classmethod
     def restore_ui(cls):
@@ -4763,9 +4779,16 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         window = cls(parent=maya_main_window())
         cls._instance = window
         if not add_to_current_maya_layout(window):
+            # Do not delete/recreate Maya's workspace from inside its own
+            # restore script. Discard only our unattached child; the shelf can
+            # create a fresh control after Maya finishes restoring the layout.
+            window._closed = True
+            scene_state.invalidate_pending_restore(window)
+            window._scene_persistence.remove()
             window.deleteLater()
             cls._instance = None
-            return cls.show_ui(dockable=True)
+            return None
+        window._maya_workspace_owned = True
         QtWidgets.QWidget.setVisible(window, True)
         window._set_media_window_title()
         return window
@@ -4778,6 +4801,8 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
                 'FrameReviewer is shutting down background workers. '
                 'A new window cannot be opened until shutdown is complete.')
         if instance is not None and not getattr(instance, '_closed', True):
+            if instance._dock_close_timer.isActive():
+                return None
             try:
                 instance.show()
                 instance.raise_()
@@ -4819,6 +4844,7 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
         window = cls(parent=maya_main_window())
         cls._instance = window
         if use_docking:
+            window._maya_workspace_owned = True
             window.show(
                 dockable=True, area=area, floating=bool(floating), retain=True,
                 uiScript='import framereviewer; framereviewer.restore()',
@@ -4833,20 +4859,24 @@ class FrameReviewerWindow(MayaQWidgetDockableMixin, QtWidgets.QDialog):
 
 
 def shutdown_ui(delete_workspace=False):
-    """Stop the live UI and optionally remove its Maya workspace control."""
+    """Stop the current reviewer; Maya alone owns its dock widget."""
     clean = True
     instance = getattr(FrameReviewerWindow, '_instance', None)
     if instance is not None:
+        if instance._maya_workspace_owned and not delete_workspace:
+            # Maya persists this very same shutdown() command in saved
+            # workspaces. Never close/delete a native-owned widget or enter
+            # a nested Qt event loop from that close callback.
+            instance.dockCloseEventTriggered()
+            return True
         try:
             clean = instance.shutdown()
             if not clean:
-                # Keep the QObject hierarchy alive while QThreads still own
-                # callbacks into it. The caller (reload()) will refuse to
-                # purge modules. Deleting the widget here would invalidate
-                # QObject receivers and can terminate Maya natively.
+                # Keep the QObject hierarchy alive until its workers stop.
                 return False
-            instance.close()
-            instance.deleteLater()
+            if not instance._maya_workspace_owned:
+                instance.close()
+                instance.deleteLater()
         except RuntimeError:
             pass
         FrameReviewerWindow._instance = None
@@ -4857,11 +4887,4 @@ def shutdown_ui(delete_workspace=False):
             cmds.deleteUI(FrameReviewerWindow._workspace_control, control=True)
         except RuntimeError:
             clean = False
-    app = QtWidgets.QApplication.instance()
-    if app is not None:
-        app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
-        app.processEvents(QtCore.QEventLoop.ExcludeUserInputEvents)
-        app.sendPostedEvents(None, QtCore.QEvent.DeferredDelete)
     return clean
-
-

@@ -76,9 +76,9 @@ def restore():
 def shutdown(delete_workspace=False):
     """Stop the live UI and every worker it owns.
 
-    Invoked by name from the workspace control's close callback, and callable
-    by hand to force a clean teardown. Returns ``True`` when every background
-    worker stopped cleanly.
+    Maya's dock close callback queues cleanup and lets Maya own the widget.
+    For explicit synchronous teardown and dock removal, pass
+    ``delete_workspace=True``. Returns ``True`` on success.
     """
     from .app.window import shutdown_ui
     return shutdown_ui(delete_workspace=delete_workspace)

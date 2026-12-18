@@ -12,11 +12,11 @@ from contextlib import contextmanager
 
 try:
     from PySide6 import QtCore, QtGui, QtWidgets
-    from shiboken6 import wrapInstance
+    from shiboken6 import getCppPointer, wrapInstance
     BINDING = 'PySide6'
 except ImportError:  # Maya 2024 and earlier
     from PySide2 import QtCore, QtGui, QtWidgets
-    from shiboken2 import wrapInstance
+    from shiboken2 import getCppPointer, wrapInstance
     BINDING = 'PySide2'
 
 Signal = QtCore.Signal
@@ -90,8 +90,8 @@ def add_to_current_maya_layout(widget):
     if omui is None:
         return False
     try:
-        pointer = omui.MQtUtil.findControl(widget.objectName())
         parent = omui.MQtUtil.getCurrentParent()
+        pointer, *_ = getCppPointer(widget)
         if pointer and parent:
             omui.MQtUtil.addWidgetToMayaLayout(int(pointer), int(parent))
             return True
