@@ -17,8 +17,16 @@ p.add_argument('--reverse',type=float,default=10)
 p.add_argument('--soak',type=float,default=0)
 p.add_argument('--prefix',default='')
 p.add_argument('--include-lanes',action='store_true',help='Keep timeline thumbnails and waveform enabled.')
+p.add_argument('--early-drag-ms', type=float,
+               help='Measure a far-away first drag this many ms after first picture.')
+p.add_argument('--early-hold-ms', type=float, default=0,
+               help='Hold the first pointer press after preview before releasing it.')
+p.add_argument('--early-drag-only', action='store_true',
+               help='Exit after --early-drag-ms to make repeated cold measurements cheaper.')
 p.add_argument('--startup-play',action='store_true',help='Measure immediate play while the optional timeline lanes open.')
 args=p.parse_args()
+if args.early_drag_only and (args.early_drag_ms is None or args.startup_play):
+    p.error('--early-drag-only requires --early-drag-ms and no --startup-play')
 # A benchmark must never import or write production scene preferences.
 scratch=tempfile.TemporaryDirectory(prefix='framereviewer-stress-')
 for leaf in ('maya','settings'):
@@ -219,25 +227,52 @@ def drag(label,targets):
     out(label,{'requests':len(wanted),'shown':len(ptiles),'p95_ms':p95(list(ptiles.values())),
                'preview_events':len(samples)-stage0,'release_to_exact_ms':min(exact) if exact else 0})
 
+def first_drag(wait_ms):
+    spin(seconds=max(0, wait_ms) / 1000)
+    initial = player._scrub_index.status()[0]
+    target = player.frame_count - 69
+    first = len(painted)
+    t, actual = click(QtCore.QEvent.MouseButtonPress, target)
+
+    def feedback():
+        return next(((kind, frame, when) for kind, frame, when in painted[first:]
+                     if when >= t and (kind == 'preview' or frame == actual)), None)
+
+    assert spin(feedback, seconds=4), 'The first drag never painted a picture.'
+    kind, frame, when = feedback()
+    spin(seconds=max(0, args.early_hold_ms) / 1000)
+    release, actual = click(QtCore.QEvent.MouseButtonRelease, target)
+    assert spin(lambda: player._presented == actual, seconds=5)
+    exact_time = next(when for frame, when in reversed(presented) if frame == actual)
+    out('early-first-drag', {'samples_ready': initial, 'shown_frame': frame, 'target': actual,
+                            'kind': kind, 'feedback_ms': round((when - t) * 1000, 2),
+                            'hold_ms': args.early_hold_ms,
+                            'press_to_exact_ms': round((exact_time - t) * 1000, 2),
+                            'release_to_exact_ms': round(max(0, exact_time - release) * 1000, 2)})
+
+
 try:
     open_media()
     assert player.frame_count >= 1440 and player.fps >= 59, 'Use the 24-second 4K/60 motion test file.'
     if args.startup_play:
         measure_play(args.forward,0,1,'startup-play')
-    initial=player._scrub_index.status()
-    measure_jumps('cold', [1000,185,1180,340,890,550])
-    player.pause()
-    wait=clock()
-    assert spin(lambda: player._scrub_index.status()[1],seconds=38), player._scrub_index.status()
-    out('index',{'initial':initial,'ready':player._scrub_index.status(),'remaining_s':round(clock()-wait,2)})
-    measure_jumps('indexed-outside-cache',[1250,220,1050,410,950,630,1400,310])
-    drag('drag-fast-forward',range(180,1260,18))
-    drag('drag-fast-reverse',range(1280,190,-18))
-    measure_play(args.forward,170,1,'forward')
-    measure_play(args.reverse,1200,-1,'reverse')
-    if args.soak:
-        measure_play(args.soak,170,1,'forward-soak')
-        measure_play(args.soak,1200,-1,'reverse-soak')
+    if args.early_drag_ms is not None and not args.startup_play:
+        first_drag(args.early_drag_ms)
+    if not args.early_drag_only:
+        initial=player._scrub_index.status()
+        measure_jumps('cold', [1000,185,1180,340,890,550])
+        player.pause()
+        wait=clock()
+        assert spin(lambda: player._scrub_index.status()[1],seconds=38), player._scrub_index.status()
+        out('index',{'initial':initial,'ready':player._scrub_index.status(),'remaining_s':round(clock()-wait,2)})
+        measure_jumps('indexed-outside-cache',[1250,220,1050,410,950,630,1400,310])
+        drag('drag-fast-forward',range(180,1260,18))
+        drag('drag-fast-reverse',range(1280,190,-18))
+        measure_play(args.forward,170,1,'forward')
+        measure_play(args.reverse,1200,-1,'reverse')
+        if args.soak:
+            measure_play(args.soak,170,1,'forward-soak')
+            measure_play(args.soak,1200,-1,'reverse-soak')
     w.close()
     app.processEvents()
     scratch.cleanup()

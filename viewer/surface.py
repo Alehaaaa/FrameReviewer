@@ -187,6 +187,7 @@ def dropped_paths(event):
 
 class PlaybackSurface(QtWidgets.QGraphicsView):
     cropChanged = Signal(object)        # QRectF in native pixels, or None
+    cropDragFinished = Signal()
     artistTrackPointsChanged = Signal(object)  # tuple of displayed native pixel positions
     scrubRequested = Signal(int)        # +/- frame delta from the wheel
     mediaDropped = Signal(object)       # local paths dropped onto the viewport
@@ -268,6 +269,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._tool = 'select'
         self._current_frame = 0
         self._drawings = {}
+        self._displayed_note_key = -1
         self._drawing_items = []
         self._selected_strokes = set()
         self._reported_selection = ()
@@ -463,6 +465,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
                                              self._image_geometry.rotation)
         self.scene().setSceneRect(0, 0, width, height)
         self._rebuild_guides()
+        self._apply_frame_transform()
         self._fit()
 
     def set_stabilization_offset(self, offset=None):
@@ -613,12 +616,25 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             return
         # A new 8-bit movie or a seek that presented different media must
         # never retain an EXR sample from the preceding displayed frame.
+        size_changed = self.frame_item.pixmap().size() != pixmap.size()
         self.frame_item.setPixmap(pixmap)
-        self._apply_frame_transform()
+        if size_changed:
+            self._apply_frame_transform()
 
     def set_scrub_preview(self, pixmap, source_frame):
         """Show a labelled drag sample above annotations, without editing them."""
         self._set_temporary_picture(pixmap, 'Scrub preview · frame {}'.format(source_frame))
+
+    def set_seek_preview(self, pixmap, preview_frame, requested_frame):
+        """Display a labelled, non-editable picture until exact decode."""
+        if preview_frame == requested_frame:
+            label = 'Preview · loading exact frame {}'.format(requested_frame)
+        else:
+            label = 'Preview {} · seeking {}'.format(preview_frame, requested_frame)
+        self._set_temporary_picture(pixmap, label)
+
+    def set_fast_preview(self, pixmap, source_frame, speed):
+        self._set_temporary_picture(pixmap, '{:g}× preview · frame {}'.format(speed, source_frame))
 
     def set_playback_preview(self, pixmap, source_frame):
         """A reduced-resolution but frame-addressed reverse playback picture."""
@@ -773,6 +789,8 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             self._place_anchor()
             if notify:
                 self.cropChanged.emit(None)
+            return
+        if previous == rect:
             return
         self._has_crop = True
         self._crop.setRect(rect)
@@ -941,14 +959,27 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._apply_draw_cursor()
 
     def set_current_frame(self, frame):
-        if int(frame) != self._current_frame and self._text_editor is not None:
+        frame = int(frame)
+        previous = self._current_frame
+        if frame == previous:
+            return
+        if self._text_editor is not None:
             self._finish_text_edit(True)
-        if int(frame) != self._current_frame:
-            self._selected_strokes.clear()
-            self._selection_key = -1
-            self._selection_drag = None
-        self._current_frame = int(frame)
-        self._rebuild_drawing_items()
+        had_selection = bool(self._selected_strokes or self._selection_drag)
+        self._selected_strokes.clear()
+        self._selection_drag = None
+        self._current_frame = frame
+        # Held notes and their neighbouring onion keys are the same until
+        # we cross an annotation key. Keep their graphics items alive.
+        key = self.active_drawing_frame() if self._drawings else -1
+        if key != self._displayed_note_key:
+            self._rebuild_drawing_items()
+        else:
+            if had_selection:
+                self._selection_marquee.hide()
+                self._update_selection_box()
+            if key >= 0 and ((previous == key) != (frame == key)):
+                self.activeAnnotationChanged.emit(key, len(self._drawing_items))
 
     def set_onion_skin(self, enabled=None, before=None, after=None,
                        opacity=None, falloff=None, tint=None):
@@ -1016,8 +1047,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
     def active_drawing_frame(self, frame=None):
         """Closest drawing key on the left, including the requested frame."""
         current = self._current_frame if frame is None else int(frame)
-        keys = [key for key in self.drawing_frames() if key <= current]
-        return max(keys) if keys else -1
+        return max((key for key in self._drawings if key <= current), default=-1)
 
     def clear_current_drawing(self):
         key = self.active_drawing_frame()
@@ -1078,6 +1108,7 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         self._remove_drawing_items()
         self._rebuild_onion_items()
         key = self.active_drawing_frame()
+        self._displayed_note_key = key
         strokes = self._drawings.get(key, []) if key >= 0 else []
         for stroke in strokes:
             item = self._make_stroke_item(stroke)
@@ -2141,7 +2172,8 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
         QtWidgets.QGraphicsView.keyPressEvent(self, event)
 
     def mousePressEvent(self, event):
-        if self._scrub_preview is not None and self._scrub_preview.isVisible():
+        if (event.button() != QtCore.Qt.MiddleButton and self._scrub_preview is not None
+                and self._scrub_preview.isVisible()):
             # Never draw or change crop against a different frame's pixels.
             event.accept()
             return
@@ -2282,7 +2314,13 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
             self._finish_erase()
             event.accept()
             return
+        finished_crop = (self._drag is not None and self._drag[0] in ('move', 'draw')
+                         and event.button() == QtCore.Qt.LeftButton)
         self._drag = None
+        if finished_crop:
+            self.cropDragFinished.emit()
+            event.accept()
+            return
         QtWidgets.QGraphicsView.mouseReleaseEvent(self, event)
 
     def leaveEvent(self, event):
@@ -2302,6 +2340,9 @@ class PlaybackSurface(QtWidgets.QGraphicsView):
 
     def tabletEvent(self, event):
         """Consume native tablet events so pressure is not flattened to mouse input."""
+        if self._scrub_preview is not None and self._scrub_preview.isVisible():
+            event.accept()
+            return
         if self._tool != 'draw' or self._native.isEmpty():
             QtWidgets.QGraphicsView.tabletEvent(self, event)
             return

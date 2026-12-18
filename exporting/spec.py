@@ -10,7 +10,6 @@ from __future__ import absolute_import
 
 from dataclasses import dataclass, field
 from fractions import Fraction
-import glob
 import os
 import re
 import subprocess
@@ -82,34 +81,66 @@ class ExportSpec:
         return output_frame_count(self.count, self.fps, self.source_fps, self.speed)
 
 
-def build_specs(snapshot, paths, source_path):
+def build_specs(snapshot, paths, source_path, overwrite_paths=None):
     """One ExportSpec per output path (``.####.`` marks an image sequence)."""
     specs = []
+    approved = None if overwrite_paths is None else {os.path.abspath(p) for p in overwrite_paths}
     for path in paths:
-        context = dict(snapshot, path=os.path.abspath(path),
-                       source_path=source_path, sequence=('.####.' in path))
+        path = os.path.abspath(path)
+        basename = os.path.basename(path)
+        sequence = (not basename.lower().endswith('.mp4') and bool(_SEQUENCE_TOKEN.search(basename)))
+        context = dict(snapshot, path=path, source_path=source_path, sequence=sequence)
+        if approved is not None:
+            context['overwrite'] = path in approved
         specs.append(ExportSpec.from_context(context, source_path))
     if not specs:
         raise ValueError('Select at least one export output.')
     return specs
 
 
-def sequence_files(pattern):
-    match = re.search(r'(#+|%0\d+d)', pattern)
+_SEQUENCE_TOKEN = re.compile(r'(?<=\.)(#+|%0([1-9][0-9]?)d)(?=\.[^.]+$)')
+
+
+def _sequence_parts(pattern):
+    directory, name = os.path.split(pattern)
+    match = _SEQUENCE_TOKEN.search(name)
     if match is None:
         raise ValueError('Sequence output must have a numbered frame pattern.')
-    found = glob.glob(pattern[:match.start()] + '*' + pattern[match.end():])
-    return sorted(path for path in found if os.path.isfile(path))
+    width = int(match.group(2)) if match.group(2) else len(match.group(1))
+    return directory, name[:match.start()], name[match.end():], width
 
 
-def count_movie_frames(ffmpeg, path, timeout=300):
+def sequence_output_pattern(pattern):
+    directory, prefix, suffix, width = _sequence_parts(pattern)
+    # FFmpeg only treats the final numbered slot as a frame placeholder.
+    name = (prefix.replace('%', '%%') + '%0{}d'.format(width) + suffix.replace('%', '%%'))
+    return os.path.join(directory, name)
+
+
+def sequence_files(pattern, include_nonfiles=False):
+    directory, prefix, suffix, width = _sequence_parts(pattern)
+    number = r'([0-9]{' + str(width) + ',})'
+    filename = re.compile(re.escape(prefix) + number + re.escape(suffix))
+    found = []
+    try:
+        with os.scandir(directory or '.') as files:
+            for entry in files:
+                match = filename.fullmatch(entry.name)
+                if match and (include_nonfiles or entry.is_file(follow_symlinks=False)):
+                    found.append((int(match.group(1)), os.path.join(directory, entry.name)))
+    except FileNotFoundError:
+        pass
+    return [path for _, path in sorted(found)]
+
+
+def count_movie_frames(ffmpeg, path, timeout=300, runner=None):
     """Decode a movie and return its video frame count."""
     args = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin', '-i', path,
             '-map', '0:v:0', '-f', 'null', '-', '-progress', 'pipe:1', '-nostats']
     kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                   env=media_environment())
     kwargs.update(_no_window_kwargs())
-    result = subprocess.run(args, timeout=timeout, **kwargs)
+    result = (runner or subprocess.run)(args, timeout=timeout, **kwargs)
     if result.returncode:
         raise RuntimeError('FFmpeg could not decode the export: {}'.format(
             result.stderr.decode('utf-8', 'replace')[-500:]))
@@ -122,7 +153,7 @@ def count_movie_frames(ffmpeg, path, timeout=300):
     return frames
 
 
-def verify_output(spec, ffmpeg=None):
+def verify_output(spec, ffmpeg=None, runner=None):
     """Check the written frame count; returns a small report dict."""
     expected = spec.output_frames
     if spec.sequence:
@@ -137,7 +168,7 @@ def verify_output(spec, ffmpeg=None):
         raise RuntimeError('Export output is missing or empty: {}'.format(spec.path))
     if not ffmpeg:
         return {'kind': 'movie', 'frames': None}
-    frames = count_movie_frames(ffmpeg, spec.path)
+    frames = count_movie_frames(ffmpeg, spec.path, runner=runner)
     if abs(frames - expected) > 1:
         raise RuntimeError('Output has {} frames, expected {}.'.format(frames, expected))
     return {'kind': 'movie', 'frames': frames}

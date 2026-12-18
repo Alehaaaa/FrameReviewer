@@ -76,12 +76,19 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self.update()
 
     def set_frame(self, frame):
-        self._frame = int(utils.clamp(frame, 0, self._count - 1))
-        if self._view_start > self._frame or self._view_end < self._frame:
+        frame = int(utils.clamp(frame, 0, self._count - 1))
+        if frame == self._frame:
+            return
+        old_x = self._x_for(self._frame)
+        self._frame = frame
+        if self._view_start > frame or self._view_end < frame:
             span = max(1.0, self._view_end - self._view_start)
-            self.set_visible_range(self._frame - span * .20,
-                                   self._frame + span * .80)
-        self.update()
+            self.set_visible_range(frame - span * .20, frame + span * .80)
+            return
+        # The playhead moves; the rest of the ruler, audio and thumbnails
+        # do not. Invalidate the old and new handles, not the whole widget.
+        for x in (old_x, self._x_for(frame)):
+            self.update(QtCore.QRect(math.floor(x) - 7, 0, 15, self.height()))
 
     def set_range(self, in_frame, out_frame):
         self._in, self._out = int(in_frame), int(out_frame)
@@ -162,7 +169,8 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         self._cache_target = tuple(desired_window) if desired_window else None
         if ranges:
             self._buffer_progress = None
-        self.update()
+        track = self._lane_rects()[2]
+        self.update(QtCore.QRect(track.left(), track.bottom() - 3, track.width(), 4))
 
     def set_buffer_progress(self, percent):
         """Show Qt's reported native-player buffer amount when ranges are unavailable."""
@@ -306,9 +314,10 @@ class MarkedTimelineSlider(QtWidgets.QWidget):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
         thumb_rect, wave_rect, track_rect = self._lane_rects()
-        if not thumb_rect.isEmpty():
+        dirty = event.region()
+        if not thumb_rect.isEmpty() and dirty.intersects(thumb_rect):
             self._paint_thumbs(painter, thumb_rect)
-        if not wave_rect.isEmpty():
+        if not wave_rect.isEmpty() and dirty.intersects(wave_rect):
             self._paint_wave(painter, wave_rect)
         self._paint_track(painter, track_rect)
         self._paint_cache(painter, track_rect)

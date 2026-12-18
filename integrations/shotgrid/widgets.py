@@ -19,6 +19,7 @@ import os
 from ...core.qtcompat import QtCore, QtGui, QtWidgets, Signal
 from . import client as shotgrid
 from ... import style
+from ...widgets.sidebar import sidebar_column, sidebar_field, sidebar_group
 
 ENTITY_ROLE = QtCore.Qt.UserRole
 
@@ -108,60 +109,78 @@ class ShotGridPanel(QtWidgets.QWidget):
         self._project = None
         self._shot = None
         self._version = None
+        self._details_version = None
         self._build_ui()
         self._refresh_connection_state()
 
     # --------------------------------------------------------------- UI
     def _build_ui(self):
-        column = QtWidgets.QVBoxLayout(self)
-        column.setContentsMargins(0, 0, 4, 0)
-        column.setSpacing(10)
-
-        def section(title):
-            box = QtWidgets.QGroupBox(title)
-            inner = QtWidgets.QVBoxLayout(box)
-            inner.setContentsMargins(8, 12, 8, 8)
-            inner.setSpacing(6)
-            column.addWidget(box)
-            return inner
+        self.setObjectName('vcPageBody')
+        self.setAutoFillBackground(False)
+        column = sidebar_column(self, spacing=10)
 
         # Connection -----------------------------------------------------
-        conn = section('Connection')
+        conn = sidebar_group(column)
+        self._connection_box = conn.parentWidget()
         self.status_lbl = QtWidgets.QLabel()
         self.status_lbl.setWordWrap(True)
-        conn.addWidget(self.status_lbl)
         row = QtWidgets.QHBoxLayout()
+        row.addWidget(self.status_lbl, 1)
         self.connect_btn = QtWidgets.QPushButton('Connect…')
+        self.connect_btn.setProperty('role', 'primary')
         self.connect_btn.clicked.connect(self._on_connect_clicked)
         self.disconnect_btn = QtWidgets.QPushButton('Disconnect')
+        self.disconnect_btn.setProperty('role', 'utility')
         self.disconnect_btn.clicked.connect(self._disconnect)
         row.addWidget(self.connect_btn, 1)
         row.addWidget(self.disconnect_btn)
         conn.addLayout(row)
 
         # Context --------------------------------------------------------
-        ctx = section('Context')
+        ctx = sidebar_group(column, 'Find a Shot')
+        self._context_box = ctx.parentWidget()
         self.project_combo = QtWidgets.QComboBox()
         self.sequence_combo = QtWidgets.QComboBox()
         self.shot_combo = QtWidgets.QComboBox()
         for label, combo in (('Project', self.project_combo),
                              ('Sequence', self.sequence_combo),
                              ('Shot', self.shot_combo)):
-            tag = QtWidgets.QLabel(label)
-            tag.setProperty('dim', True)
-            ctx.addWidget(tag)
-            ctx.addWidget(combo)
+            combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(8)
+            sidebar_field(ctx, label, combo, label_width=78)
         self.project_combo.currentIndexChanged.connect(self._on_project_changed)
         self.sequence_combo.currentIndexChanged.connect(self._on_sequence_changed)
         self.shot_combo.currentIndexChanged.connect(self._on_shot_changed)
 
         # Versions -------------------------------------------------------
-        ver = section('Versions')
+        ver = sidebar_group(column, 'Versions')
+        self._version_box = ver.parentWidget()
         self.version_list = QtWidgets.QListWidget()
-        self.version_list.setFixedHeight(150)
+        self.version_list.setFixedHeight(117)
         self.version_list.currentItemChanged.connect(self._on_version_changed)
         self.version_list.itemDoubleClicked.connect(lambda *_: self._load_version())
         ver.addWidget(self.version_list)
+
+        self.load_btn = QtWidgets.QPushButton('Open Version')
+        self.load_btn.setProperty('role', 'primary')
+        self.load_btn.clicked.connect(self._load_version)
+        ver.addWidget(self.load_btn)
+
+        self.details_btn = QtWidgets.QToolButton()
+        self.details_btn.setText('Version Details')
+        self.details_btn.setObjectName('vcDisclosure')
+        self.details_btn.setCheckable(True)
+        self.details_btn.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+        self.details_btn.setChecked(True)
+        self.details_btn.setArrowType(QtCore.Qt.DownArrow)
+        self.details_btn.toggled.connect(self._toggle_version_details)
+        ver.addWidget(self.details_btn)
+        self._details = QtWidgets.QWidget()
+        self._details_layout = QtWidgets.QVBoxLayout(self._details)
+        self._details_layout.setContentsMargins(0, 0, 0, 0)
+        self._details_layout.setSpacing(6)
+        self._details.hide()  # reveal once a version has been selected
+        ver.addWidget(self._details)
 
         detail = QtWidgets.QHBoxLayout()
         self.thumb_lbl = QtWidgets.QLabel()
@@ -175,26 +194,18 @@ class ShotGridPanel(QtWidgets.QWidget):
         self.summary_lbl.setAlignment(QtCore.Qt.AlignTop)
         self.summary_lbl.setTextFormat(QtCore.Qt.RichText)
         detail.addWidget(self.summary_lbl, 1)
-        ver.addLayout(detail)
+        self._details_layout.addLayout(detail)
 
-        self.load_btn = QtWidgets.QPushButton('Load into Player')
-        self.load_btn.clicked.connect(self._load_version)
-        ver.addWidget(self.load_btn)
-
-        # Context playlist: queue every listed version of this shot into the
-        # main Playlist so a reviewer can step through them in order.
-        self.queue_btn = QtWidgets.QPushButton('Queue Versions → Playlist')
+        self.queue_btn = QtWidgets.QPushButton('Queue Shot Versions')
+        self.queue_btn.setToolTip('Add the listed versions of this shot to the main playlist')
         self.queue_btn.clicked.connect(self._queue_context_playlist)
         self.queue_btn.setVisible(self._queue_playlist is not None)
-        ver.addWidget(self.queue_btn)
+        self._details_layout.addWidget(self.queue_btn)
 
-        # Notes ----------------------------------------------------------
-        notes = section('Notes')
         self.notes_view = QtWidgets.QTextBrowser()
         self.notes_view.setOpenExternalLinks(True)
         self.notes_view.setMinimumHeight(120)
-        notes.addWidget(self.notes_view)
-
+        self._details_layout.addWidget(self.notes_view)
         column.addStretch(1)
 
     # ------------------------------------------------------- connection
@@ -204,9 +215,11 @@ class ShotGridPanel(QtWidgets.QWidget):
         self.connect_btn.setVisible(not connected)
         self.disconnect_btn.setVisible(connected)
         self.connect_btn.setEnabled(available)
-        for widget in (self.project_combo, self.sequence_combo, self.shot_combo,
-                       self.version_list, self.load_btn, self.queue_btn):
-            widget.setEnabled(connected)
+        self._context_box.setVisible(connected)
+        self._version_box.setVisible(connected)
+        self.load_btn.setEnabled(connected and self._version is not None)
+        self.details_btn.setEnabled(connected and self._version is not None)
+        self.queue_btn.setEnabled(connected and self._shot is not None)
         if not available:
             self.status_lbl.setText(
                 "<span style='color:%s'>shotgun_api3 is not installed.</span><br>"
@@ -216,7 +229,7 @@ class ShotGridPanel(QtWidgets.QWidget):
                 "<span style='color:%s'>● Connected</span><br>%s"
                 % (style.ACCENT_HI, html.escape(self._site or '')))
         else:
-            self.status_lbl.setText('Not connected.')
+            self.status_lbl.setText('Connect to browse shots and versions.')
 
     def _on_connect_clicked(self):
         dialog = ShotGridLoginDialog(
@@ -340,11 +353,32 @@ class ShotGridPanel(QtWidgets.QWidget):
         self._bump('notes')  # even when clearing the final selected Version
         self._bump('thumb')
         self._version = current.data(ENTITY_ROLE) if current is not None else None
+        self._details_version = None
+        self.load_btn.setEnabled(self.sg is not None and self._version is not None)
+        self.details_btn.setEnabled(self.sg is not None and self._version is not None)
+        self._details.setVisible(self._version is not None and self.details_btn.isChecked())
+        self.queue_btn.setEnabled(self.sg is not None and self._shot is not None)
         if not self._version:
             self.summary_lbl.clear()
             self.thumb_lbl.clear()
             self.notes_view.clear()
             return
+        if self.details_btn.isChecked():
+            self._show_version_details()
+
+    def _toggle_version_details(self, opened):
+        self.details_btn.setArrowType(QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
+        self._details.setVisible(opened)
+        if opened:
+            self._show_version_details()
+
+    def _show_version_details(self):
+        if self.sg is None or self._version is None:
+            return
+        version_id = self._version.get('id')
+        if self._details_version == version_id:
+            return
+        self._details_version = version_id
         self.summary_lbl.setText(_version_summary(self._version))
         self._load_thumbnail(self._version)
         self._load_notes(self._version)
@@ -463,7 +497,7 @@ class ShotGridPanel(QtWidgets.QWidget):
             QtWidgets.QMessageBox.warning(self, 'Could not queue versions', message)
 
     def _reset_load_button(self):
-        self.load_btn.setText('Load into Player')
+        self.load_btn.setText('Open Version')
         self.load_btn.setEnabled(self.sg is not None)
 
     # ----------------------------------------------------- offline publication

@@ -121,7 +121,7 @@ def placeholder_image(policy, size):
 class _MovieDecoder(threading.Thread):
     """Stream frames ``start..end`` of a movie from one FFmpeg process."""
 
-    def __init__(self, cache, ffmpeg, path, fps, start, end, size, generation, ceiling):
+    def __init__(self, cache, ffmpeg, path, fps, start, end, size, generation, ceiling, threads, source_stride=1):
         threading.Thread.__init__(self, name='FrameReviewerMovieDecode')
         self.daemon = True
         self.cache, self.ffmpeg, self.path = cache, ffmpeg, path
@@ -129,6 +129,8 @@ class _MovieDecoder(threading.Thread):
         self.start_frame, self.end = int(start), int(end)
         self.position = int(start)          # next frame this decoder emits
         self.ceiling = ceiling
+        self.threads = threads
+        self.source_stride = source_stride
         self._cancel = threading.Event()
         self._proc = None
 
@@ -150,12 +152,15 @@ class _MovieDecoder(threading.Thread):
     def run(self):
         width, height = self.size
         frame_bytes = width * height * 4
+        scale = 'scale={}:{}:flags=bilinear'.format(width, height)
+        if self.source_stride > 1:
+            scale = r'select=not(mod(n\,{})),'.format(self.source_stride) + scale
         args = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin',
-                '-threads', str(self.cache.decode_threads), '-filter_threads', '1',
+                '-threads', str(self.threads), '-filter_threads', '1',
                 '-ss', '{:.6f}'.format(self.start_frame / self.fps), '-i', self.path,
                 '-an', '-sn', '-dn', '-map', '0:v:0',
                 '-frames:v', str(self.end - self.start_frame + 1),
-                '-vf', 'scale={}:{}:flags=bilinear'.format(width, height),
+                '-vf', scale,
                 '-threads', '1', '-vsync', '0', '-pix_fmt', 'bgra',
                 '-f', 'rawvideo', 'pipe:1']
         kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -188,6 +193,7 @@ class _MovieDecoder(threading.Thread):
                     pass
                 if self._proc.stdout is not None:
                     self._proc.stdout.close()
+            self.cache._movie_exited(self.generation)
 
 
 class FrameCache(QtCore.QObject):
@@ -197,15 +203,17 @@ class FrameCache(QtCore.QObject):
     frameReady = Signal(int)          # GUI thread: a frame became available
     changed = Signal(object, object)  # cached ranges, wanted window
     failed = Signal(str)
+    _delivery_ready = Signal()
 
     def __init__(self, ffmpeg, frame_count, fps, width, height, files=None,
                  movie=None, budget_mb=DEFAULT_CACHE_MB,
                  decode_width=DEFAULT_DECODE_WIDTH, mode=CACHE_LOOKAHEAD,
-                 workers=4, missing_policy='black', parent=None):
+                 workers=4, missing_policy='black', parent=None, source_stride=1):
         super().__init__(parent)
         self.ffmpeg = ffmpeg
         self.frame_count = max(1, int(frame_count))
         self.fps = max(0.001, float(fps))
+        self.source_stride = max(1, int(source_stride))
         self.files = list(files or [])       # one path (or None: hole) per frame
         self.missing_policy = missing_policy
         self.movie = movie
@@ -218,7 +226,7 @@ class FrameCache(QtCore.QObject):
         self._condition = threading.Condition()
         self._generation = 0
         self._decoder = None
-        self._pool = []
+        self._pool = set()
         self._queue = []
         self._inflight = set()
         self._wanted = set()
@@ -239,10 +247,8 @@ class FrameCache(QtCore.QObject):
         self._seek_timer = QtCore.QTimer(self)
         self._seek_timer.setSingleShot(True)
         self._seek_timer.timeout.connect(self._schedule)
-        self._flush = QtCore.QTimer(self)
-        self._flush.setInterval(8)
-        self._flush.timeout.connect(self._flush_delivered)
-        self._flush.start()
+        self._delivery_queued = False
+        self._delivery_ready.connect(self._flush_delivered, QtCore.Qt.QueuedConnection)
 
     # -- public ----------------------------------------------------------
     @property
@@ -319,7 +325,6 @@ class FrameCache(QtCore.QObject):
 
     def shutdown(self):
         self._closed = True
-        self._flush.stop()
         self._seek_timer.stop()
         self._generation += 1
         self._stop_decoder()
@@ -435,9 +440,15 @@ class FrameCache(QtCore.QObject):
         # wanted interval; new frames extend the same stream as the head moves.
         if self.mode != CACHE_OFF and self._direction > 0:
             end = end_limit
+        threads = self.decode_threads
+        if self._scrubbing and self._scrub_final and threads >= 4:
+            # Measured 4K long-GOP seeks benefit from two extra threads on
+            # roomy hosts. The steady playback decoder remains unchanged.
+            threads = min(6, max(threads, (os.cpu_count() or threads) - 2))
         self._generation += 1
         self._decoder = _MovieDecoder(self, self.ffmpeg, self.movie, self.fps,
-                                      start, end, self.size, self._generation, ceiling)
+                                      start, end, self.size, self._generation, ceiling, threads,
+                                      source_stride=self.source_stride)
         self._last_decoder_start = time.monotonic()
         self._decoder.start()
 
@@ -448,19 +459,30 @@ class FrameCache(QtCore.QObject):
             return not self._closed and not decoder.stopped
 
     def _schedule_files(self, missing):
+        pending_workers = []
         with self._condition:
             self._queue = [f for f in missing
                            if f < len(self.files) and f not in self._inflight]
-        self._pool = [t for t in self._pool if t.is_alive()]
-        while len(self._pool) < self._workers and self._queue:
-            worker = threading.Thread(target=self._file_worker,
-                                      args=(self._generation,),
-                                      name='FrameReviewerImageDecode')
-            worker.daemon = True
-            self._pool.append(worker)
+            slots = min(len(self._queue), self._workers - len(self._pool))
+            for _ in range(slots):
+                worker = threading.Thread(target=self._file_worker,
+                                          args=(self._generation,),
+                                          name='FrameReviewerImageDecode', daemon=True)
+                self._pool.add(worker)
+                pending_workers.append(worker)
+        for worker in pending_workers:
             worker.start()
 
     def _file_worker(self, generation):
+        try:
+            self._read_queued_files(generation)
+        finally:
+            with self._condition:
+                self._pool.discard(threading.current_thread())
+                if self._queue:
+                    self._queue_delivery_locked()
+
+    def _read_queued_files(self, generation):
         while True:
             with self._condition:
                 self._condition.wait_for(lambda: self._closed or not self._queue or
@@ -485,6 +507,7 @@ class FrameCache(QtCore.QObject):
                 self._inflight.discard(frame)
                 if not self._closed and frame in self._wanted:
                     self._pending.append((generation, frame, image))
+                    self._queue_delivery_locked()
 
     def _unreadable(self, frame):
         image = QtGui.QImage(self.size[0], self.size[1], QtGui.QImage.Format_ARGB32)
@@ -503,6 +526,18 @@ class FrameCache(QtCore.QObject):
             self._generation += 1
 
     # -- worker callbacks (any thread) -----------------------------------
+    def _queue_delivery_locked(self):
+        # One queued Qt wake per burst. Idle/paused caches do not wake Maya
+        # on a timer, and decoding never paints from its worker thread.
+        if not self._closed and not self._delivery_queued:
+            self._delivery_queued = True
+            self._delivery_ready.emit()
+
+    def _movie_exited(self, generation):
+        with self._condition:
+            if generation == self._generation:
+                self._queue_delivery_locked()
+
     def _deliver_movie(self, decoder, image):
         with self._condition:
             frame = decoder.position
@@ -510,6 +545,7 @@ class FrameCache(QtCore.QObject):
                     not decoder.stopped):
                 if frame in self._wanted:
                     self._pending.append((decoder.generation, frame, image))
+                    self._queue_delivery_locked()
                 if self._scrubbing and not self._scrub_final:
                     # Keep only the nearest sample since the last GUI tick.
                     # It never contributes to the exact-frame cache bar.
@@ -517,15 +553,20 @@ class FrameCache(QtCore.QObject):
                     if (sample is None or sample[0] != decoder.generation or
                             abs(frame - self._playhead) <= abs(sample[1] - self._playhead)):
                         self._scrub_sample = (decoder.generation, frame, image)
+                        self._queue_delivery_locked()
             decoder.position += 1
 
     def _decoder_failed(self, generation, message):
         with self._condition:
             if not self._closed and generation == self._generation:
                 self._pending.append((generation, None, message))
+                self._queue_delivery_locked()
 
     def _flush_delivered(self):
         with self._condition:
+            self._delivery_queued = False
+            if self._closed:
+                return
             pending, self._pending = self._pending, []
             sample, self._scrub_sample = self._scrub_sample, None
             self._condition.notify_all()

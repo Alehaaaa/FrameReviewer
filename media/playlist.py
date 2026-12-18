@@ -18,6 +18,7 @@ import os
 from ..core.qtcompat import QtCore, QtGui, QtWidgets, Signal
 from ..playback import composition as comp
 from ..app.session import Source, Representation, KIND_SEQUENCE, ROLE_ORIGINAL
+from ..widgets.sidebar import sidebar_column, sidebar_field, sidebar_group
 from .. import style
 
 
@@ -46,6 +47,8 @@ _TITLE_ROLE = int(QtCore.Qt.UserRole) + 1
 _DETAIL_ROLE = int(QtCore.Qt.UserRole) + 2
 _OFFLINE_ROLE = int(QtCore.Qt.UserRole) + 3
 _ACTIVE_ROLE = int(QtCore.Qt.UserRole) + 4
+_PATH_ROLE = int(QtCore.Qt.UserRole) + 5
+_SEARCH_ROLE = int(QtCore.Qt.UserRole) + 6
 
 
 class _SourceDelegate(QtWidgets.QStyledItemDelegate):
@@ -57,7 +60,7 @@ class _SourceDelegate(QtWidgets.QStyledItemDelegate):
     """
 
     def sizeHint(self, option, index):
-        return QtCore.QSize(180, 57)
+        return QtCore.QSize(180, 48)
 
     def paint(self, painter, option, index):
         rect = option.rect.adjusted(4, 2, -4, -3)
@@ -70,17 +73,17 @@ class _SourceDelegate(QtWidgets.QStyledItemDelegate):
         accent = QtGui.QColor(_color('SIDE_ACCENT', '#83b8df'))
         painter.save()
         painter.setRenderHint(QtGui.QPainter.Antialiasing, True)
-        background = QtGui.QColor(_color('SIDE_CARD', '#343a41'))
-        if hovered:
-            background = QtGui.QColor(_color('SIDE_HOVER', '#3d4650'))
-        if selected:
-            background = QtGui.QColor(_color('SIDE_ACTIVE', '#364c5e'))
-        border = QtGui.QColor(_color('SIDE_BORDER', '#454d55'))
-        if selected:
-            border = accent
-        painter.setPen(QtGui.QPen(border, 1))
-        painter.setBrush(background)
-        painter.drawRoundedRect(rect, 5, 5)
+        if selected or hovered:
+            color = (_color('SIDE_ACTIVE', '#364c5e') if selected else
+                     _color('SIDE_HOVER', '#3d4650'))
+            painter.setBrush(QtGui.QColor(color))
+            painter.setPen(QtCore.Qt.NoPen)
+            painter.drawRoundedRect(rect, 4, 4)
+        else:
+            separator = QtGui.QColor(_color('SIDE_BORDER', '#454d55'))
+            separator.setAlpha(100)
+            painter.setPen(separator)
+            painter.drawLine(rect.left()+12, rect.bottom()+1, rect.right()-10, rect.bottom()+1)
         if active:
             painter.setPen(QtCore.Qt.NoPen)
             painter.setBrush(accent)
@@ -89,7 +92,9 @@ class _SourceDelegate(QtWidgets.QStyledItemDelegate):
 
         left = rect.left() + 12
         right = rect.right() - 11
-        status = 'OFFLINE' if offline else 'READY'
+        status = 'Offline' if offline else ''
+        detail = str(index.data(_DETAIL_ROLE) or '')
+        title_y = rect.top() + (3 if detail else (rect.height() - 20) // 2)
         status_color = QtGui.QColor(_color('WARNING', '#ca9674') if offline
                                     else _color('SIDE_SUBTLE', '#788592'))
         small_font = QtGui.QFont(option.font)
@@ -98,7 +103,7 @@ class _SourceDelegate(QtWidgets.QStyledItemDelegate):
         painter.setFont(small_font)
         status_width = QtGui.QFontMetrics(small_font).horizontalAdvance(status)
         painter.setPen(status_color)
-        painter.drawText(QtCore.QRect(left, rect.top() + 9,
+        painter.drawText(QtCore.QRect(left, title_y,
                                       max(0, right - left), 16),
                          QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter, status)
         title_font = QtGui.QFont(option.font)
@@ -108,20 +113,20 @@ class _SourceDelegate(QtWidgets.QStyledItemDelegate):
         painter.setFont(title_font)
         painter.setPen(QtGui.QColor(_color('SIDE_TEXT', '#e1e6ec')))
         title = str(index.data(_TITLE_ROLE) or index.data(QtCore.Qt.DisplayRole) or '')
-        title_width = max(0, right - left - status_width - 12)
+        title_width = max(0, right - left - (status_width + 12 if status else 0))
         title = QtGui.QFontMetrics(title_font).elidedText(
             title, QtCore.Qt.ElideMiddle, title_width)
-        painter.drawText(QtCore.QRect(left, rect.top() + 7,
+        painter.drawText(QtCore.QRect(left, title_y,
                                       title_width, 20),
                          QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, title)
-        painter.setFont(small_font)
-        painter.setPen(QtGui.QColor(_color('SIDE_MUTED', '#a0aab5')))
-        detail = str(index.data(_DETAIL_ROLE) or '')
-        detail = QtGui.QFontMetrics(small_font).elidedText(
-            detail, QtCore.Qt.ElideRight, max(0, right - left))
-        painter.drawText(QtCore.QRect(left, rect.top() + 29,
-                                      max(0, right - left), 17),
-                         QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, detail)
+        if detail:
+            painter.setFont(small_font)
+            painter.setPen(QtGui.QColor(_color('SIDE_MUTED', '#a0aab5')))
+            detail = QtGui.QFontMetrics(small_font).elidedText(
+                detail, QtCore.Qt.ElideRight, max(0, right - left))
+            painter.drawText(QtCore.QRect(left, rect.top() + 23,
+                                          max(0, right - left), 17),
+                             QtCore.Qt.AlignVCenter | QtCore.Qt.AlignLeft, detail)
         painter.restore()
 
 
@@ -156,38 +161,31 @@ class PlaylistPanel(QtWidgets.QWidget):
         self.setObjectName('FrameReviewerPlaylist')
         self._suspend = False
         self._active_path = None
+        self._visible_count = self._offline_count = 0
         self._controller = None
 
-        root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(1, 2, 1, 2)
-        root.setSpacing(10)
-        media_card = QtWidgets.QFrame(self)
-        media_card.setObjectName('playlistMediaCard')
-        media_layout = QtWidgets.QVBoxLayout(media_card)
-        media_layout.setContentsMargins(9, 9, 9, 9)
-        media_layout.setSpacing(7)
-        root.addWidget(media_card, 1)
+        root = sidebar_column(self, (0, 0, 0, 0), 0)
+        media_layout = sidebar_group(root, name='playlistMediaCard', spacing=0, stretch=1)
 
         media_header = QtWidgets.QHBoxLayout()
         media_header.setSpacing(6)
-        media_title = QtWidgets.QLabel('MEDIA')
-        media_title.setObjectName('playlistSectionTitle')
         self.media_summary = QtWidgets.QLabel('0 clips')
         self.media_summary.setObjectName('playlistCount')
-        self.media_summary.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        media_header.addWidget(media_title)
+        self.media_summary.setWordWrap(True)
+        self.media_summary.setMinimumWidth(0)
+        self.media_summary.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignVCenter)
         media_header.addWidget(self.media_summary, 1)
-        media_layout.addLayout(media_header)
+        toolbar_layout = sidebar_group(media_layout, name='playlistToolbar',
+                                       margins=(14, 10, 14, 10), spacing=8)
+        toolbar_layout.addLayout(media_header)
 
-        media_hint = QtWidgets.QLabel('Double-click to open  ·  Drag to reorder')
-        media_hint.setObjectName('playlistHint')
-        media_layout.addWidget(media_hint)
-
-        filter_row = QtWidgets.QHBoxLayout()
+        self.filter_box = QtWidgets.QWidget()
+        filter_row = QtWidgets.QHBoxLayout(self.filter_box)
+        filter_row.setContentsMargins(0, 0, 0, 0)
         filter_row.setSpacing(6)
         self.search = QtWidgets.QLineEdit()
         self.search.setObjectName('playlistSearch')
-        self.search.setPlaceholderText('Search clips, tags, versions…')
+        self.search.setPlaceholderText('Search clips…')
         self.search.setToolTip('Filter by clip name, path, role, tags, or version')
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self._apply_filter)
@@ -197,10 +195,12 @@ class PlaylistPanel(QtWidgets.QWidget):
         self.missing_only.toggled.connect(self._apply_filter)
         filter_row.addWidget(self.search, 1)
         filter_row.addWidget(self.missing_only)
-        media_layout.addLayout(filter_row)
+        toolbar_layout.addWidget(self.filter_box)
 
         self.list = _PlaylistWidget()
         self.list.setObjectName('playlistSourceList')
+        self.list.setAccessibleName('Playlist clips')
+        self.list.setToolTip('Double-click to open. Drag to reorder. Right-click for clip actions.')
         self.list.setItemDelegate(_SourceDelegate(self.list))
         self.list.setMouseTracking(True)
         self.list.setSpacing(0)
@@ -210,76 +210,54 @@ class PlaylistPanel(QtWidgets.QWidget):
         self.list.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
         self.list.setDragDropMode(QtWidgets.QAbstractItemView.InternalMove)
         self.list.setDefaultDropAction(QtCore.Qt.MoveAction)
-        self.list.itemSelectionChanged.connect(self._emit_composition)
+        self.list.itemSelectionChanged.connect(self._on_selection_changed)
         self.list.itemSelectionChanged.connect(self._update_summary)
         self.list.itemDoubleClicked.connect(
             lambda item: self.activateRequested.emit(item.data(QtCore.Qt.UserRole)))
         self.list.model().rowsMoved.connect(self._on_rows_moved)
         media_layout.addWidget(self.list, 1)
 
-        controls = QtWidgets.QHBoxLayout()
-        controls.setSpacing(5)
-        add_btn = QtWidgets.QPushButton('+ Add')
+        add_btn = QtWidgets.QPushButton('Add Clips…')
         add_btn.setObjectName('playlistPrimary')
         add_btn.setToolTip('Add media files to the review playlist')
         add_btn.clicked.connect(self._add_files)
-        self.remove_btn = QtWidgets.QPushButton('Remove')
-        self.remove_btn.setObjectName('playlistSecondary')
-        self.remove_btn.setToolTip('Remove selected clips (keeps the currently open clip)')
-        self.remove_btn.clicked.connect(self._remove_selected)
-        relink_btn = QtWidgets.QPushButton('Relink')
-        relink_btn.setObjectName('playlistSecondary')
-        relink_btn.setToolTip('Choose a new media representation for the selected source')
-        relink_btn.clicked.connect(self._relink_selected)
-        clear_btn = QtWidgets.QPushButton('Clear')
-        clear_btn.setObjectName('playlistQuiet')
-        clear_btn.setToolTip('Clear the playlist except for the currently open clip')
-        clear_btn.clicked.connect(self.clear)
-        for button, stretch in ((add_btn, 1), (self.remove_btn, 0),
-                                (relink_btn, 0), (clear_btn, 0)):
-            button.setMinimumHeight(27)
-            button.setCursor(QtCore.Qt.PointingHandCursor)
-            controls.addWidget(button, stretch)
-        media_layout.addLayout(controls)
+        self.more_btn = QtWidgets.QToolButton()
+        self.more_btn.setText('•••')
+        self.more_btn.setAccessibleName('Playlist options')
+        self.more_btn.setToolTip('Relink, remove, or refresh clips')
+        self.more_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        self.more_btn.setMinimumWidth(32)
+        self.more_menu = QtWidgets.QMenu(self.more_btn)
+        self.more_btn.setMenu(self.more_menu)
+        media_header.addWidget(add_btn)
+        media_header.addWidget(self.more_btn)
+        self.more_menu.addAction('Refresh File Status', self._refresh_availability)
+        self.more_menu.addSeparator()
+        self._relink_action = self.more_menu.addAction('Relink Selected…', self._relink_selected)
+        self._remove_action = self.more_menu.addAction('Remove Selected', self._remove_selected)
+        self.more_menu.addAction('Clear Other Clips', self.clear)
+        self.more_menu.aboutToShow.connect(self._sync_clip_actions)
+        self.list.setContextMenuPolicy(QtCore.Qt.CustomContextMenu)
+        self.list.customContextMenuRequested.connect(
+            lambda point: self.more_menu.popup(self.list.viewport().mapToGlobal(point)))
 
-        role_row = QtWidgets.QHBoxLayout()
-        role_row.setSpacing(8)
-        role_label = QtWidgets.QLabel('Version')
-        role_label.setObjectName('playlistFieldLabel')
-        role_row.addWidget(role_label)
         self.role_combo = QtWidgets.QComboBox()
         self.role_combo.setObjectName('playlistRoleCombo')
-        self.role_combo.setToolTip('Choose a media representation for the active or selected clip')
+        self.role_combo.setToolTip('Choose the representation of the selected clip')
         self.role_combo.addItem('Active / Automatic', 'automatic')
         for role in ('original', 'published', 'review', 'proxy', 'playblast', 'exr'):
             self.role_combo.addItem(role.title(), role)
         self.role_combo.currentIndexChanged.connect(self._request_role_change)
-        role_row.addWidget(self.role_combo, 1)
-        media_layout.addLayout(role_row)
+        version_layout = sidebar_group(media_layout, name='playlistInspector',
+                                       margins=(14, 8, 14, 0))
+        sidebar_field(version_layout, 'Version', self.role_combo, label_width=46)
         self.list.itemSelectionChanged.connect(self._sync_role_combo)
 
         # -- composition mode (applied live) ------------------------------
-        compare_card = QtWidgets.QFrame(self)
-        compare_card.setObjectName('playlistCompareCard')
-        compare_layout = QtWidgets.QVBoxLayout(compare_card)
-        compare_layout.setContentsMargins(10, 10, 10, 10)
-        compare_layout.setSpacing(7)
-        compare_header = QtWidgets.QHBoxLayout()
-        compare_title = QtWidgets.QLabel('COMPARISON')
-        compare_title.setObjectName('playlistSectionTitle')
-        self.compare_summary = QtWidgets.QLabel('All clips in order')
+        compare_layout = sidebar_group(root, name='playlistCompareCard',
+                                       margins=(14, 8, 14, 10))
+        self.compare_summary = QtWidgets.QLabel()
         self.compare_summary.setObjectName('playlistCount')
-        self.compare_summary.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignVCenter)
-        compare_header.addWidget(compare_title)
-        compare_header.addWidget(self.compare_summary, 1)
-        compare_layout.addLayout(compare_header)
-        root.addWidget(compare_card)
-
-        mode_row = QtWidgets.QHBoxLayout()
-        mode_row.setSpacing(8)
-        playback_label = QtWidgets.QLabel('Mode')
-        playback_label.setObjectName('playlistFieldLabel')
-        mode_row.addWidget(playback_label)
         self.mode_combo = QtWidgets.QComboBox()
         self.mode_combo.setObjectName('playlistModeCombo')
         self.mode_combo.setToolTip('Sequence uses all sources. Comparisons use selected sources, or all if none are selected.')
@@ -287,13 +265,8 @@ class PlaylistPanel(QtWidgets.QWidget):
             self.mode_combo.addItem(label, key)
         self.mode_combo.currentIndexChanged.connect(self._emit_composition)
         self.mode_combo.currentIndexChanged.connect(self._update_summary)
-        mode_row.addWidget(self.mode_combo, 1)
-        compare_layout.addLayout(mode_row)
-
-        self.compare_hint = QtWidgets.QLabel()
-        self.compare_hint.setObjectName('playlistHint')
-        self.compare_hint.setWordWrap(True)
-        compare_layout.addWidget(self.compare_hint)
+        sidebar_field(compare_layout, 'View', self.mode_combo, label_width=46)
+        compare_layout.addWidget(self.compare_summary)
 
         parameter_row = QtWidgets.QHBoxLayout()
         parameter_row.setSpacing(8)
@@ -358,22 +331,22 @@ class PlaylistPanel(QtWidgets.QWidget):
         muted = _color('SIDE_MUTED', '#a0aab5')
         self.setStyleSheet('''
             QWidget#FrameReviewerPlaylist {{ background: transparent; }}
-            QFrame#playlistMediaCard, QFrame#playlistCompareCard {{
-                background: {card}; border: 1px solid {border};
-                border-radius: 7px;
-            }}
+            QFrame#playlistToolbar {{ background: {card}; border: 0; }}
+            QFrame#playlistMediaCard, QFrame#playlistInspector,
+            QFrame#playlistCompareCard {{ background: transparent; border: 0; }}
             QLabel#playlistSectionTitle {{ color: {text};
                 font-weight: 700; font-size: 10px; letter-spacing: 1px;
                 background: transparent; border: none; }}
-            QLabel#playlistCount, QLabel#playlistHint,
+            QLabel#vcFieldLabel, QLabel#playlistCount, QLabel#playlistHint,
             QLabel#playlistFieldLabel {{ color: {muted};
                 background: transparent; border: none; }}
             QLabel#playlistCount {{ font-size: 10px; }}
             QLabel#playlistHint {{ font-size: 10px; }}
             QLabel#playlistFieldLabel {{ font-size: 11px; min-width: 48px; }}
             QListWidget#playlistSourceList {{ background: {surface};
-                border: 1px solid {border}; border-radius: 5px;
-                padding: 2px 1px; outline: 0; }}
+                border: 0; border-top: 1px solid {border};
+                border-bottom: 1px solid {border};
+                padding: 2px 7px; outline: 0; }}
             QListWidget#playlistSourceList::item {{ border: none;
                 padding: 0; margin: 0; }}
             QLineEdit#playlistSearch, QComboBox#playlistRoleCombo,
@@ -401,31 +374,28 @@ class PlaylistPanel(QtWidgets.QWidget):
                    text=text, muted=muted,
                    accent_hover=_color('SIDE_ACCENT', '#83b8df')))
 
+    def _sync_clip_actions(self):
+        selected = self.list.selectedItems()
+        self._remove_action.setEnabled(bool(selected))
+        self._relink_action.setEnabled(bool(selected) and self._controller is not None)
+
     def _update_summary(self, *args):
         count = self.list.count()
-        visible = sum(not item.isHidden() for item in self._items())
-        offline = sum(bool(item.data(_OFFLINE_ROLE)) for item in self._items())
-        if visible != count:
-            summary = '{} of {} clips'.format(visible, count)
-        else:
-            summary = '{} clip{}'.format(count, '' if count == 1 else 's')
+        visible = self._visible_count
+        offline = self._offline_count
+        summary = ('{} of {} clips'.format(visible, count) if visible != count else
+                   '{} clip{}'.format(count, '' if count == 1 else 's'))
         if offline:
             summary += ' · {} offline'.format(offline)
         self.media_summary.setText(summary)
-        if self.composition_mode() == comp.SEQUENCE:
-            self.compare_summary.setText('All clips in order')
-            self.compare_hint.setText('Sequence plays the full playlist, even when filtered.')
-        else:
+        comparison = self.composition_mode() != comp.SEQUENCE
+        self.compare_summary.setVisible(comparison)
+        if comparison:
             selected = len(self.list.selectedItems())
             self.compare_summary.setText(
-                '{} selected'.format(selected) if selected else 'All clips')
-            if self.composition_mode() == comp.GRID:
-                self.compare_hint.setText(
-                    'Tile selected clips, or clear selection to include all.')
-            else:
-                self.compare_hint.setText(
-                    'First two selected clips become A and B. '
-                    'Clear selection to use the first two in the playlist.')
+                'Select two clips' if selected == 1 and self.composition_mode() != comp.GRID else
+                '{} selected'.format(selected) if selected else
+                ('All clips' if self.composition_mode() == comp.GRID else 'First two clips'))
 
     @staticmethod
     def _format_rate(value):
@@ -439,7 +409,7 @@ class PlaylistPanel(QtWidgets.QWidget):
         metadata = (source.metadata if source is not None else {}) or {}
         timing = (source.timing if source is not None else {}) or {}
         role = (source.active_role or ROLE_ORIGINAL) if source else 'Original'
-        details = [str(role).title()]
+        details = [str(role).title()] if str(role).lower() != "original" else []
         if timing.get('frame_count'):
             frames = int(timing['frame_count'])
             details.append('{}f @ {}'.format(frames,
@@ -460,6 +430,9 @@ class PlaylistPanel(QtWidgets.QWidget):
         item.setData(_TITLE_ROLE, name)
         item.setData(_DETAIL_ROLE, '  ·  '.join(details))
         item.setData(_OFFLINE_ROLE, not exists)
+        item.setData(_PATH_ROLE, path or '')
+        item.setData(_SEARCH_ROLE, ' '.join((name, path or '', str(role),
+                     str(version or ''), ' '.join(map(str, tags)))).casefold())
         item.setData(_ACTIVE_ROLE, active)
         # Preserve a useful accessible/plain-text label for search, tooling,
         # and the default widget behavior outside the custom paint delegate.
@@ -478,17 +451,18 @@ class PlaylistPanel(QtWidgets.QWidget):
 
     # -- model ------------------------------------------------------------
     def paths(self):
-        if self._controller is not None:
-            return [self._source_path(item.data(QtCore.Qt.UserRole))
-                    for item in self._items()]
-        return [self.list.item(row).data(QtCore.Qt.UserRole)
-                for row in range(self.list.count())]
+        return self._paths_for(self._items())
+
+    def _paths_for(self, items):
+        ids = [item.data(QtCore.Qt.UserRole) for item in items]
+        if self._controller is None:
+            return ids
+        sources = {source.id: source for source in self._controller.session.sources}
+        return [sources[ident].active_path() if ident in sources else None
+                for ident in ids]
 
     def selected_paths(self):
-        if self._controller is not None:
-            return [self._source_path(item.data(QtCore.Qt.UserRole))
-                    for item in self.list.selectedItems()]
-        return [item.data(QtCore.Qt.UserRole) for item in self.list.selectedItems()]
+        return self._paths_for(self.list.selectedItems())
 
     def _items(self):
         return [self.list.item(row) for row in range(self.list.count())]
@@ -501,27 +475,26 @@ class PlaylistPanel(QtWidgets.QWidget):
                for item in self.list.selectedItems()]
         return ids or self.source_ids()
 
-    def _source_path(self, source_id):
-        source = self._controller.session.source(source_id)
-        return source.active_path() if source is not None else None
-
     def set_session(self, controller):
         """Project playlist rows from a live Session, preserving stable IDs."""
-        selected = set(self.effective_source_ids()) if self._controller else set()
+        selected = {item.data(QtCore.Qt.UserRole)
+                    for item in self.list.selectedItems()} if self._controller else set()
         suspended = self._suspend
+        list_blocked = self.list.blockSignals(True)
         self._suspend = True
         try:
             self._controller = controller
+            current = controller.current
+            path = ((controller.resolved_path(current) or current.active_path())
+                    if current else None)
+            self._active_path = os.path.abspath(path) if path else None
             self.list.clear()
             for source in controller.session.sources:
-                self._append_source(source)
-            self._active_path = (controller.current.active_path()
-                                 if controller.current else None)
-            self.set_active_path(self._active_path)
-            if selected:
-                for item in self._items():
-                    item.setSelected(item.data(QtCore.Qt.UserRole) in selected)
+                item = self._append_source(source)
+                if source.id in selected:
+                    item.setSelected(True)
         finally:
+            self.list.blockSignals(list_blocked)
             self._suspend = suspended
         self._apply_filter()
         self._sync_role_combo()
@@ -540,23 +513,28 @@ class PlaylistPanel(QtWidgets.QWidget):
     def _apply_filter(self, *args):
         wanted = self.search.text().strip().casefold()
         offline_only = self.missing_only.isChecked()
+        visible = offline = 0
         for item in self._items():
-            source = (self._controller.session.source(item.data(QtCore.Qt.UserRole))
-                      if self._controller is not None else None)
-            path = (self._controller.resolved_path(source) if source else
-                    item.data(QtCore.Qt.UserRole))
-            offline = not bool(path and os.path.exists(path))
-            if offline != bool(item.data(_OFFLINE_ROLE)):
-                name = (source.name or os.path.basename(path or '') or source.id
-                        if source else os.path.basename(path or '') or path or '')
-                self._set_item_presentation(item, name, path, not offline, source)
-            text = item.text() + ' ' + item.toolTip()
-            if source is not None:
-                text += ' ' + ' '.join(str(tag) for tag in
-                                       (source.metadata or {}).get('tags', []))
-            item.setHidden((wanted and wanted not in text.casefold()) or
-                           (offline_only and not offline))
+            missing = bool(item.data(_OFFLINE_ROLE))
+            matches = (not wanted or wanted in (item.data(_SEARCH_ROLE) or ''))
+            show = matches and (not offline_only or missing)
+            if item.isHidden() == show:
+                item.setHidden(not show)
+            visible += show
+            offline += missing
+        self._visible_count, self._offline_count = visible, offline
         self._update_summary()
+
+    def _refresh_availability(self):
+        # Do not check every network path on every keystroke.
+        for item in self._items():
+            ident = item.data(QtCore.Qt.UserRole)
+            source = self._controller.session.source(ident) if self._controller is not None else None
+            path = ((self._controller.resolved_path(source) or source.active_path())
+                    if source else ident)
+            self._set_item_presentation(
+                item, item.data(_TITLE_ROLE), path or '', bool(path and os.path.exists(path)), source)
+        self._apply_filter()
 
     def _sync_role_combo(self, *args):
         if self._controller is None:
@@ -587,9 +565,9 @@ class PlaylistPanel(QtWidgets.QWidget):
     def _on_rows_moved(self, *args):
         if self._suspend or self._controller is None:
             return
-        self._controller.reorder(self.source_ids())
-        self.sourcesChanged.emit(self.source_ids())
-        self._update_summary()
+        ids = self.source_ids()
+        self._controller.reorder(ids)
+        self.sourcesChanged.emit(ids)
         self._emit_composition()
 
     def comparison_parameters(self):
@@ -719,32 +697,20 @@ class PlaylistPanel(QtWidgets.QWidget):
         return self.mode_combo.currentData()
 
     def set_active_path(self, path):
-        """Mark the loaded row without changing composition selection."""
+        """Mark the loaded row without changing comparison selection or doing I/O."""
         if not path:
             return
-        target = os.path.normpath(os.path.abspath(path))
+        target = os.path.abspath(path)
+        if target == self._active_path:
+            return
         self._active_path = target
-        suspended = self._suspend
-        self._suspend = True
-        try:
-            for row in range(self.list.count()):
-                item = self.list.item(row)
-                item_id = item.data(QtCore.Qt.UserRole)
-                source = (self._controller.session.source(item_id)
-                          if self._controller is not None else None)
-                raw = (self._controller.resolved_path(source)
-                       if source is not None else item_id)
-                item_path = os.path.normpath(raw or '')
-                font = item.font()
-                font.setBold(item_path == target)
-                item.setFont(font)
-                name = ((source.name if source is not None else
-                         os.path.basename(item_path)) or item_path)
-                self._set_item_presentation(item, name, raw,
-                                            os.path.exists(raw or ''), source)
-        finally:
-            self._suspend = suspended
-        self.list.viewport().update()
+        for item in self._items():
+            raw = item.data(_PATH_ROLE)
+            active = bool(raw and os.path.normpath(os.path.abspath(raw)) == target)
+            if active != bool(item.data(_ACTIVE_ROLE)):
+                item.setData(_ACTIVE_ROLE, active)
+                item.setText(('▶ ' if active else '') + (item.data(_TITLE_ROLE) or '') +
+                             ('  [missing]' if item.data(_OFFLINE_ROLE) else ''))
 
     def _append_path(self, path):
         item = QtWidgets.QListWidgetItem()
@@ -759,13 +725,18 @@ class PlaylistPanel(QtWidgets.QWidget):
         self._suspend = bool(suspended)
 
     # -- composition ------------------------------------------------------
+    def _on_selection_changed(self, *args):
+        # Sequence always plays the full ordered bin, so selecting rows is
+        # only an edit/inspection action. Don't reopen media or reset playback.
+        if self.composition_mode() != comp.SEQUENCE:
+            self._emit_composition()
+
     def _emit_composition(self, *args):
         if self._suspend:
             return
-        if not self.paths():
-            return
-        self.compositionChanged.emit(self.effective_paths(),
-                                     self.composition_mode())
+        paths = self.effective_paths()
+        if paths:
+            self.compositionChanged.emit(paths, self.composition_mode())
 
     # -- editing ----------------------------------------------------------
     def _add_files(self):

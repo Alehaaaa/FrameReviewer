@@ -138,6 +138,32 @@ class RealPlaybackTests(unittest.TestCase):
         self.assertLessEqual(len(cache._frames), 96)
         self.assertEqual(set(cache._frames) - set(cache.wanted()), set())
 
+    def test_cache_delivery_is_queued_and_quiet_after_frames_arrive(self):
+        from framereviewer.core.qtcompat import QtCore
+        from framereviewer.playback.cache import FrameCache, CACHE_OFF
+        cache = FrameCache(FFMPEG, self.info.frame_count, 24, 96, 54,
+                           movie=self.path, mode=CACHE_OFF)
+        self.addCleanup(cache.shutdown)
+        seen = []
+        wakes = []
+        cache.frameReady.connect(
+            lambda frame: seen.append((frame, QtCore.QThread.currentThread() == self.app.thread())))
+        cache._delivery_ready.connect(lambda: wakes.append(True), QtCore.Qt.QueuedConnection)
+        cache.focus(390)
+        self.until(lambda: cache.has(390))
+        self.assertIn((390, True), seen)
+        self.until(lambda: cache._decoder is None)
+        self.app.processEvents()
+        before = len(wakes)
+        until = time.monotonic() + .10
+        while time.monotonic() < until:
+            self.app.processEvents()
+            time.sleep(.002)
+        self.assertEqual(len(wakes), before)
+        cache.focus(8)
+        self.until(lambda: cache.has(8))
+        self.assertIn((8, True), seen)
+
     def test_rapid_seek_reverse_and_marked_wrap_are_frame_accurate(self):
         cache = self.new_cache()
         cache.focus(10)
@@ -330,6 +356,38 @@ class RealPlaybackTests(unittest.TestCase):
         index.close()
         self.assertIsNone(index.read(240))
 
+    def test_early_keyframes_are_preview_only_and_full_index_takes_over(self):
+        from framereviewer.playback.scrub_index import ScrubIndex
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = str(Path(folder.name) / 'keyframes.mp4')
+        result = subprocess.run(
+            [FFMPEG, '-v', 'error', '-i', self.path, '-an', '-c:v', 'libx264',
+             '-threads', '1', '-preset', 'ultrafast', '-g', '24', '-sc_threshold', '0',
+             '-pix_fmt', 'yuv420p', path],
+            env=media_environment(), capture_output=True, timeout=15)
+        if b'Unknown encoder' in result.stderr:
+            self.skipTest('FFmpeg libx264 is unavailable')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        index = ScrubIndex(FFMPEG, probe(FFPROBE, QtGui.QImageReader, path))
+        self.addCleanup(index.close)
+        index._extract_anchors()
+        early = index.read_near(69)
+        self.assertIsNotNone(early)
+        frame, jpg = early
+        self.assertNotEqual(frame, 69)
+        self.assertLessEqual(abs(frame - 69), 12)
+        color = QtGui.QImage.fromData(jpg, 'JPEG').pixelColor(20, 20)
+        self.assertLessEqual(abs(color.red() - frame), 4)
+        self.assertIsNone(index.read_near(69, previous=frame))
+        self.assertIsNone(index.read(69))
+        self.assertFalse(index.is_frame_complete())
+        index.start()
+        self.until(index.is_frame_complete, timeout=10)
+        self.assertEqual(index.read_near(69)[0], 69)
+        index.close()
+        self.assertIsNone(index.read_near(69))
+
     def test_scrub_preview_never_becomes_the_committed_picture(self):
         from framereviewer.playback.player import Player
         from framereviewer.playback import player as player_module
@@ -382,7 +440,225 @@ class RealPlaybackTests(unittest.TestCase):
         color = surface.image.pixelColor(0, 0)
         self.assertEqual((color.red(), color.green()), (134, 1))
 
+    def test_held_indexed_scrub_refines_without_waiting_for_release(self):
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        surface = Mock()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        self.until(lambda: player._presented == 0)
+        player._scrub_index.start()
+        self.until(player._scrub_index.is_frame_complete, timeout=10)
+        self.assertFalse(player.cache.has(390))
+        player.scrub(390)
+        surface.set_scrub_preview.assert_called_once()
+        self.assertTrue(player._show_scrub_samples)
+        self.until(lambda: player._presented == 390)
+        surface.clear_scrub_preview.assert_called_once()
+        color = player.cache.get(390).pixelColor(20, 20)
+        self.assertEqual((color.red(), color.green()), (134, 1))
+        player.scrub(390, final=True)
+        self.assertEqual(player._presented, 390)
+
+    def test_uncached_jump_shows_preview_without_committing_until_exact(self):
+        from copy import copy
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        surface = Mock()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        exact = []
+        player.framePresented.connect(exact.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(copy(self.info))
+        self.until(lambda: player._presented == 0)
+        player._scrub_index.start()
+        self.until(player._scrub_index.is_frame_complete, timeout=10)
+        player.info.width = 3840
+        self.assertFalse(player.cache.has(398))
+        player.seek(398)
+        self.assertEqual(surface.set_seek_preview.call_args.args[1:], (398, 398))
+        self.assertEqual(exact, [0])
+        self.assertEqual(player._presented, 0)
+        # A newer request wins even when both were issued in one Qt turn.
+        player.scrub(200, final=True)
+        self.assertEqual(surface.set_seek_preview.call_args.args[1:], (200, 200))
+        self.until(lambda: player._presented == 200)
+        self.assertEqual(exact, [0, 200])
+        self.assertFalse(player._seek_preview_timer.isActive())
+        color = player.cache.get(200).pixelColor(20, 20)
+        self.assertEqual((color.red(), color.green()), (200, 0))
+
+    def test_sparse_jump_probe_is_latest_only_and_closes(self):
+        from copy import copy
+        from framereviewer.playback.scrub_index import ScrubIndex
+
+        info = copy(self.info)
+        info.width = 3840
+        index = ScrubIndex(FFMPEG, info)
+        self.addCleanup(index.close)
+        index.request_keyframe(62)
+        index.request_keyframe(310)
+        self.until(lambda: index.jump_sample(310) is not None, timeout=4)
+        self.assertIsNone(index.jump_sample(62))
+        sample, jpeg = index.jump_sample(310)
+        self.assertLessEqual(abs(sample - 310), int(info.fps * 2))
+        self.assertFalse(QtGui.QImage.fromData(jpeg, 'JPEG').isNull())
+        self.assertIsNone(index.read(310))
+        index.request_keyframe(390)
+        index.close()
+        self.until(lambda: not index._jump_running, timeout=3)
+        self.assertIsNone(index.jump_sample(390))
+        self.assertIsNone(index._jump_proc)
+
+    def test_closing_during_source_priority_wakes_preview_worker(self):
+        from copy import copy
+        from threading import Event, Thread
+        from framereviewer.playback.scrub_index import ScrubIndex
+
+        info = copy(self.info)
+        info.width = 3840
+        index = ScrubIndex(FFMPEG, info)
+        self.addCleanup(index.close)
+        started = Event()
+        result = []
+        def wait_for_background():
+            started.set()
+            result.append(index._wait_for_dense_slot())
+
+        index.defer_dense_decode()
+        worker = Thread(target=wait_for_background)
+        worker.start()
+        self.assertTrue(started.wait(1))
+        index.close()
+        worker.join(timeout=1)
+        self.assertEqual(result, [False])
+
+    def test_background_soundtrack_is_audio_only_and_keeps_start_offset(self):
+        import json
+        import wave
+        from framereviewer.playback.soundtrack import SoundtrackJob
+
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        source = str(Path(folder.name) / "delayed-audio.mkv")
+        subprocess.run(
+            [FFMPEG, '-v', 'error', '-i', self.path, '-itsoffset', '0.25', '-i', self.path,
+             '-map', '0:v:0', '-map', '1:a:0', '-t', '1.0', '-c', 'copy', source],
+            env=media_environment(), check=True, timeout=15)
+        job = SoundtrackJob(FFMPEG)
+        self.addCleanup(job.close)
+        done = []
+        job.ready.connect(done.append)
+        job.start(source, 1, 1)
+        self.until(lambda: bool(done), timeout=10)
+        soundtrack = Path(done[0])
+        self.assertTrue(soundtrack.is_file())
+        raw = subprocess.check_output(
+            [FFPROBE, '-v', 'error', '-show_entries', 'stream=codec_type',
+             '-of', 'json', str(soundtrack)], env=media_environment(), timeout=10)
+        self.assertEqual(json.loads(raw)['streams'], [{'codec_type': 'audio'}])
+        with wave.open(str(soundtrack), 'rb') as audio:
+            self.assertEqual(audio.getframerate(), 48000)
+            self.assertEqual(audio.getnchannels(), 1)
+            self.assertEqual(audio.getnframes(), 60000)  # 1 s clip + device safety tail
+            self.assertEqual(audio.readframes(8000), bytes(16000))
+            audio.setpos(16000)
+            self.assertNotEqual(audio.readframes(4000), bytes(8000))
+        job.close()
+        self.assertFalse(soundtrack.exists())
+
+    def test_pcm_payload_offset_and_length(self):
+        import wave
+        import struct
+        from framereviewer.playback.pcm_audio import pcm_wave_layout
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        wav = Path(folder.name) / "short.wav"
+        with wave.open(str(wav), "wb") as track:
+            track.setparams((2, 2, 48000, 0, 'NONE', 'not compressed'))
+            track.writeframes(struct.pack('<hh', -123, 123) * 128)
+        channels, rate, stride, count, offset = pcm_wave_layout(str(wav))
+        self.assertEqual((channels, rate, stride, count), (2, 48000, 4, 128))
+        self.assertEqual(wav.read_bytes()[offset:offset + 4], struct.pack('<hh', -123, 123))
+
+    def test_muted_transport_leaves_audio_unopened_until_requested(self):
+        from framereviewer.playback.player import Player
+        from unittest.mock import Mock, patch
+        player = Player(FFMPEG, Mock())
+        self.addCleanup(player.shutdown)
+        player.set_muted(True)
+        player.load(self.info)
+        with patch.object(player, '_build_audio') as build, patch(
+                'framereviewer.playback.player.sys.platform', 'other'):
+            self.until(lambda: player._presented == 0)
+            player.play()
+            self.until(lambda:player.current_frame > 1)
+            build.assert_not_called()
+            self.assertEqual(player._audio_path, self.info.path)
+            player.set_muted(False)
+            self.until(lambda: build.called)
+            build.assert_called_once_with(self.info.path)
+
+    def test_pcm_play_start_anchors_video_to_consumed_audio(self):
+        from framereviewer.playback.player import Player
+        from unittest.mock import Mock, patch
+
+        player = Player(FFMPEG, Mock())
+        audio = Mock()
+        player._audio = audio
+        player.current_frame = 100
+        player._pcm_start = (audio, 1667, 10.12)
+        with patch('framereviewer.playback.player.time.perf_counter', return_value=10.05):
+            audio.position.return_value = 1667
+            self.assertFalse(player._align_pcm_start())
+            audio.position.return_value = 1680
+            self.assertTrue(player._align_pcm_start())
+        self.assertAlmostEqual(player._anchor_time, 10.037)
+        self.assertEqual(player._anchor_frame, 100)
+        self.assertIsNone(player._pcm_start)
+
+    def test_long_4k_index_reduces_preview_size_not_frame_sampling(self):
+        from copy import copy
+        from framereviewer.playback.scrub_index import ScrubIndex
+
+        info = copy(self.info)
+        info.width, info.height, info.fps, info.frame_count = 3840, 2160, 60, 5760
+        index = ScrubIndex(FFMPEG, info)
+        self.addCleanup(index.close)
+        self.assertEqual(index.stride, 1)
+        self.assertLess(index.preview_side, 540)
+        self.assertGreaterEqual(index.preview_side, 320)
+        self.assertTrue(index.has_early_pass)
+
+    def test_small_audio_drift_uses_rate_instead_of_reseeking(self):
+        from framereviewer.playback.player import Player
+        from unittest.mock import Mock, patch
+
+        player = Player(FFMPEG, Mock())
+        audio = Mock()
+        audio.duration.return_value = 10000
+        audio.position.return_value = 4900
+        audio.playbackRate.return_value = 1.0
+        player._audio = audio
+        player._audio_only = True
+        player.playing = True
+        player.current_frame = 120
+        with patch.object(player, '_audio_playing', return_value=True):
+            player._sync_audio()
+            audio.setPosition.assert_not_called()
+            self.assertGreater(audio.setPlaybackRate.call_args.args[0], 1)
+            player._sync_audio(force=True)
+            audio.setPosition.assert_called_once_with(5000)
+
     def test_open_does_not_initialize_audio_before_picture(self):
+        import sys
         from framereviewer.playback.player import Player
         from unittest.mock import Mock, patch
         player = Player(FFMPEG, Mock())
@@ -394,7 +670,15 @@ class RealPlaybackTests(unittest.TestCase):
             self.assertTrue(player._audio_timer.isActive())
             audio.assert_not_called()
             player.play()
-            audio.assert_called_once_with(self.info.path)
+            self.until(lambda: audio.called, timeout=8)
+            audio.assert_called_once()
+            if sys.platform == 'darwin':
+                soundtrack = Path(audio.call_args.args[0])
+                self.assertEqual(soundtrack.suffix, '.wav')
+                self.assertNotEqual(soundtrack, Path(self.info.path))
+                self.assertTrue(soundtrack.is_file())
+            else:
+                audio.assert_called_once_with(self.info.path)
             self.assertFalse(player._audio_timer.isActive())
 
     def test_indexed_4k_reverse_presents_previews_then_commits_the_original(self):
@@ -433,6 +717,97 @@ class RealPlaybackTests(unittest.TestCase):
         self.assertTrue(player.cache._active)
         self.assertFalse(player._reverse_proxy)
         surface.clear_scrub_preview.assert_called()
+
+    def test_play_preserves_seek_preview_until_exact_and_resumes(self):
+        from copy import copy
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        surface = Mock()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        exact = []
+        player.framePresented.connect(exact.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(copy(self.info))
+        self.until(lambda: player._presented == 0)
+        player._scrub_index.start()
+        self.until(player._scrub_index.is_frame_complete, timeout=10)
+        player.info.width = 3840
+        self.assertFalse(player.cache.has(365))
+        player.seek(365)
+        shown = player._scrub_sample_frame
+        self.assertEqual(shown, 365)
+        surface.clear_scrub_preview.reset_mock()
+        player.play()
+        self.assertEqual(player._scrub_sample_frame, shown)
+        surface.clear_scrub_preview.assert_not_called()
+        self.until(lambda: player._presented is not None and player._presented >= 368)
+        self.assertEqual(exact[1], 365)
+        surface.clear_scrub_preview.assert_called_once()
+
+    def test_cold_three_speed_movie_stream_resumes_exact_on_pause(self):
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        surface = Mock()
+        player = Player(FFMPEG, surface)
+        self.addCleanup(player.shutdown)
+        player.cache_policy.scrub_previews = False  # no warm index to rely on
+        exact, previews = [], []
+        player.framePresented.connect(exact.append)
+        player.playbackPreviewPresented.connect(previews.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        self.until(lambda: player._presented == 0)
+        player.set_speed(3)
+        player.seek(255)
+        player.play()
+        self.assertTrue(player._fast_proxy)
+        self.assertIsNotNone(player._fast_cache)
+        self.until(lambda: len(previews) >= 6)
+        self.assertGreater(previews[-1], previews[0])
+        self.assertEqual(exact, [0])
+        self.assertIsNotNone(surface.set_fast_preview.call_args)
+        shown_frame = player.current_frame
+        player.pause()
+        self.until(lambda: player._presented == shown_frame)
+        self.assertFalse(player._fast_proxy)
+        self.assertIsNone(player._fast_cache)
+        self.assertEqual(exact[-1], shown_frame)
+        color = player.cache.get(shown_frame).pixelColor(20, 20)
+        self.assertEqual((color.red(), color.green()), (shown_frame % 256, shown_frame // 256))
+
+    def test_three_speed_preview_survives_disabling_navigation_index(self):
+        from framereviewer.playback.player import Player
+        from framereviewer.playback import player as player_module
+        from unittest.mock import Mock, patch
+
+        player = Player(FFMPEG, Mock())
+        self.addCleanup(player.shutdown)
+        samples = []
+        player.playbackPreviewPresented.connect(samples.append)
+        with patch.object(player_module, 'HAVE_MULTIMEDIA', False):
+            player.load(self.info)
+        self.until(lambda: player._presented == 0)
+        player._scrub_index.start()
+        self.until(player._scrub_index.is_frame_complete, timeout=10)
+        player.set_speed(3)
+        player.seek(110)
+        player.play()
+        self.until(lambda: len(samples) >= 3)
+        self.assertTrue(player._fast_proxy)
+        self.assertIsNone(player._fast_cache)
+        player.set_scrub_previews(False)
+        self.assertTrue(player._fast_proxy)
+        self.assertIsNotNone(player._fast_cache)
+        before = len(samples)
+        self.until(lambda: len(samples) >= before + 3)
+        player.set_speed(1)
+        self.assertFalse(player._fast_proxy)
+        self.until(lambda: player._presented is not None and player.cache.has(player._presented))
 
     def test_cold_reverse_without_preview_does_not_skip_the_waiting_frame(self):
         from framereviewer.playback.player import Player

@@ -245,7 +245,7 @@ class TrackingJob(QtCore.QThread):
     def __init__(self, ffmpeg, path, seq_files, fps, start, end, crop,
                  flip_h, flip_v, parent=None, mode=1, frame_size=None,
                  frame_numbers=None, existing_source_frames=None,
-                 reference=None, manual_points=None):
+                 reference=None, manual_points=None, luma_stream=False):
         QtCore.QThread.__init__(self, parent)
         self.ffmpeg = ffmpeg
         self.path = path
@@ -286,6 +286,7 @@ class TrackingJob(QtCore.QThread):
         self.mode = int(mode)
         self.frame_size = tuple(map(int, frame_size)) if frame_size else None
         self._proc = None
+        self.luma_stream = bool(luma_stream)
         self.quality_by_frame = {}
         self.feature_points_by_frame = {}
         self.manual_points = (tuple(tuple(p) for p in manual_points)
@@ -383,29 +384,40 @@ class TrackingJob(QtCore.QThread):
                 yield self._read_frame(index)
             return
         width, height = self.frame_size
-        frame_bytes = width * height * 3
-        if frame_bytes < 3:
+        channels = 1 if self.luma_stream else 3
+        frame_bytes = width * height * channels
+        if width < 2 or height < 2:
             raise RuntimeError('Invalid tracking frame dimensions')
         span = self.end_frame - self.start_frame + 1
         # Same CFR source-index selection as the single-frame fallback; preserve
         # native decode order without FFmpeg inserting duplicate frames.
         before, after = self._movie_seek_options(self.start_frame)
         cmd = [self.ffmpeg, '-hide_banner', '-loglevel', 'error', '-nostdin']
+        if self.luma_stream:
+            cmd += ['-threads', '4' if max(width, height) >= 2560 else '2', '-filter_threads', '1']
         cmd += before + ['-i', self.path] + after + [
                '-map', '0:v:0', '-frames:v', str(span),
                '-an', '-sn', '-vsync', '0',
-               '-pix_fmt', 'bgr24', '-f', 'rawvideo', 'pipe:1']
+               '-pix_fmt', 'gray' if self.luma_stream else 'bgr24',
+               '-threads', '1', '-f', 'rawvideo', 'pipe:1']
         kwargs = dict(stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                       bufsize=0)
         kwargs.update(_no_window_kwargs())
         kwargs['env'] = media_environment()
         proc = subprocess.Popen(cmd, **kwargs)
         self._proc = proc
+        read_into = getattr(os, 'readv', None)
+        fd = proc.stdout.fileno()
+        shape = (height, width) if self.luma_stream else (height, width, 3)
         try:
             for index in range(self.start_frame, self.end_frame + 1):
-                pixels = bytearray()
+                # Write directly into the frame's final array storage. The
+                # previous gray frame is retained by LK, so never reuse it.
+                pixels = np.empty(frame_bytes, dtype=np.uint8)
+                destination = memoryview(pixels)
+                offset = 0
                 last_progress = time.monotonic()
-                while len(pixels) < frame_bytes:
+                while offset < frame_bytes:
                     if self.isInterruptionRequested():
                         return
                     if os.name != 'nt':
@@ -415,15 +427,21 @@ class TrackingJob(QtCore.QThread):
                                 raise RuntimeError(
                                     'Tracking decoder stalled at frame {}'.format(index))
                             continue
-                    part = os.read(proc.stdout.fileno(),
-                                   min(1024 * 1024, frame_bytes - len(pixels)))
-                    if not part:
+                    target = destination[offset:offset + 1024 * 1024]
+                    if read_into is None:  # Windows has no os.readv.
+                        part = os.read(fd, len(target))
+                        count = len(part)
+                        target[:count] = part
+                    else:
+                        count = read_into(fd, (target,))
+                    if not count:
+                        if self.isInterruptionRequested():
+                            return
                         raise RuntimeError(
                             'Tracking decoder ended early at frame {}'.format(index))
-                    pixels.extend(part)
+                    offset += count
                     last_progress = time.monotonic()
-                yield np.frombuffer(pixels, np.uint8).reshape(
-                    (height, width, 3))
+                yield pixels.reshape(shape)
         finally:
             self.stop_now()
             proc.wait()
@@ -480,12 +498,13 @@ class TrackingJob(QtCore.QThread):
             span = self.end_frame - self.start_frame + 1
             if span <= 0:
                 raise ValueError('Invalid tracking range.')
+            last_progress_percent = -1
             for index, image in enumerate(self._frames(), self.start_frame):
                 if self.isInterruptionRequested():
                     return
                 if image is None:
                     raise RuntimeError('Could not decode frame {}'.format(index))
-                gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+                gray = image if image.ndim == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
                 if self.flip_h or self.flip_v:
                     flip = -1 if self.flip_h and self.flip_v else (1 if self.flip_h else 0)
                     gray = cv2.flip(gray, flip)
@@ -602,7 +621,10 @@ class TrackingJob(QtCore.QThread):
                         observations[index] = (True, detected)
                 previous = gray
                 if index % 5 == 0 or index == self.end_frame:
-                    self.progress.emit(int(100 * (index - self.start_frame + 1) / span))
+                    percent = int(100 * (index - self.start_frame + 1) / span)
+                    if percent != last_progress_percent:
+                        last_progress_percent = percent
+                        self.progress.emit(percent)
             if self.isInterruptionRequested():
                 return
             self.quality_by_frame = quality

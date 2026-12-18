@@ -5,83 +5,103 @@ from __future__ import absolute_import
 from ..core.qtcompat import QtCore, QtWidgets
 
 
-class SidebarBuilder(object):
-    """Create consistent sidebar pages, cards, hints and numeric controls."""
+def sidebar_column(widget, margins=(14, 14, 14, 12), spacing=12):
+    """The shared spacing contract, also usable by standalone tool panels."""
+    layout = QtWidgets.QVBoxLayout(widget)
+    layout.setContentsMargins(*margins)
+    layout.setSpacing(spacing)
+    return layout
 
-    def __init__(self, stack, pages, settings):
+
+def sidebar_scroll(body=None):
+    """Wrap one scrolling body without horizontal overflow or a second border."""
+    viewport = QtWidgets.QScrollArea()
+    viewport.setObjectName('vcPageScroll')
+    viewport.setWidgetResizable(True)
+    viewport.setFrameShape(QtWidgets.QFrame.NoFrame)
+    viewport.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+    viewport.viewport().setAutoFillBackground(False)
+    if body is not None:
+        viewport.setWidget(body)
+    return viewport
+
+
+def sidebar_group(parent, title=None, *, name='vcSection', margins=(0, 0, 0, 0),
+                  spacing=7, stretch=0):
+    """Build a flat section or toolbar band; the caller owns the controls."""
+    frame = QtWidgets.QFrame()
+    frame.setObjectName(name)
+    layout = sidebar_column(frame, margins, spacing)
+    layout.heading = QtWidgets.QLabel(title) if title else None
+    if layout.heading is not None:
+        layout.heading.setObjectName('vcCardTitle')
+        layout.addWidget(layout.heading)
+    parent.addWidget(frame, stretch)
+    return layout
+
+
+def sidebar_field(parent, text, control, *, label_width=0, spacing=8, buddy=None):
+    """Align a field label and give keyboard users a corresponding buddy."""
+    row = QtWidgets.QHBoxLayout()
+    row.setSpacing(spacing)
+    label = QtWidgets.QLabel(text)
+    label.setObjectName('vcFieldLabel')
+    label.setProperty('dim', True)
+    if label_width:
+        label.setFixedWidth(max(label_width, label.sizeHint().width()))
+    row.addWidget(label)
+    if isinstance(control, QtWidgets.QLayout):
+        row.addLayout(control, 1)
+    else:
+        row.addWidget(control, 1)
+        if buddy is None:
+            buddy = control
+    if buddy is not None:
+        label.setBuddy(buddy)
+    parent.addLayout(row)
+    return row
+
+
+class SidebarBuilder(object):
+    """Compose the main tool stack from common, lightweight primitives."""
+
+    def __init__(self, stack, pages):
         self.stack = stack
         self.pages = pages
-        self.settings = settings
+        self._shells = {}
 
     def page(self, name, scrollable=True):
-        widget = QtWidgets.QWidget()
-        widget.setObjectName('vcPageBody')
-        layout = QtWidgets.QVBoxLayout(widget)
-        layout.setContentsMargins(12, 12, 12, 12)
-        layout.setSpacing(10)
-        # Playlist passes scrollable=False: it owns an independently scrollable
-        # media list, and a second QScrollArea would compress it and steal
-        # wheel events.
-        panel = widget
-        if scrollable:
-            panel = QtWidgets.QScrollArea()
-            panel.setObjectName('vcPageScroll')
-            panel.setWidgetResizable(True)
-            panel.setFrameShape(QtWidgets.QFrame.NoFrame)
-            panel.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-            panel.viewport().setAutoFillBackground(False)
-            panel.setWidget(widget)
-        self.stack.addWidget(panel)
-        self.pages[name] = panel
+        body = QtWidgets.QWidget()
+        body.setObjectName('vcPageBody')
+        layout = sidebar_column(body)
+        # Playlist owns its own scrolling clip list.
+        panel = sidebar_scroll(body) if scrollable else body
+        shell = QtWidgets.QWidget()
+        shell.setObjectName('vcPageBody')
+        shell_layout = sidebar_column(shell, (0, 0, 0, 0), 0)
+        shell_layout.addWidget(panel, 1)
+        self.stack.addWidget(shell)
+        self.pages[name] = shell
+        self._shells[name] = shell_layout
         return layout
 
-    def section(self, layout, title, collapsible=False, collapsed=False):
-        """Build a distinct, breathable group with optional disclosure."""
-        card = QtWidgets.QFrame()
-        card.setObjectName('vcCard')
-        card_layout = QtWidgets.QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 12)
-        card_layout.setSpacing(9)
-        key = None
-        if collapsible:
-            key = 'sidebar/sections/' + title.lower().replace(' ', '_')
-            opened = self.settings.get_bool(key, not collapsed)
-            heading = QtWidgets.QToolButton()
-            heading.setObjectName('vcDisclosure')
-            heading.setText(title)
-            heading.setCheckable(True)
-            heading.setChecked(opened)
-            heading.setMinimumHeight(22)
-            heading.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
-            heading.setArrowType(
-                QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
-        else:
-            opened = True
-            heading = QtWidgets.QLabel(title)
-            heading.setObjectName('vcCardTitle')
-        card_layout.addWidget(heading)
+    def action_bar(self, name):
+        """Keep the primary action reachable while the tool options scroll."""
+        return sidebar_group(self._shells[name], name='vcSideFooter',
+                             margins=(14, 10, 14, 12))
 
-        content = QtWidgets.QWidget()
-        inner = QtWidgets.QVBoxLayout(content)
-        inner.setContentsMargins(0, 0, 0, 0)
-        inner.setSpacing(8)
-        inner.heading = heading
-        inner.content = content
-        inner.card = card
-        card_layout.addWidget(content)
-        content.setVisible(opened)
-        if collapsible:
-            heading.toggled.connect(
-                lambda value, body=content, button=heading, setting=key:
-                self._toggle_section(value, body, button, setting))
-        layout.addWidget(card)
-        return inner
+    section = staticmethod(sidebar_group)
 
-    def _toggle_section(self, opened, body, button, key):
-        body.setVisible(opened)
-        button.setArrowType(
-            QtCore.Qt.DownArrow if opened else QtCore.Qt.RightArrow)
-        self.settings.set(key, bool(opened))
+    @staticmethod
+    def subgroup(layout, title):
+        return sidebar_group(layout, title, margins=(0, 3, 0, 3), spacing=6)
+
+    @staticmethod
+    def rule(layout):
+        line = QtWidgets.QFrame()
+        line.setObjectName('vcSectionRule')
+        line.setFixedHeight(1)
+        layout.addWidget(line)
 
     @staticmethod
     def hint(text):
@@ -115,4 +135,5 @@ class SidebarBuilder(object):
         return slider, spin, caption, container
 
 
-__all__ = ['SidebarBuilder']
+__all__ = ['SidebarBuilder', 'sidebar_column', 'sidebar_field',
+           'sidebar_group', 'sidebar_scroll']

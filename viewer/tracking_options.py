@@ -4,10 +4,10 @@ from importlib.util import find_spec
 
 
 TRACKING_MODES = (
-    (1, '1 Point · Position'),
-    (2, '2 Points · Rotation / Scale'),
-    (3, '3 Points · Affine'),
-    (4, 'Perspective · 4+ Features'),
+    (1, '1 point · Position'),
+    (2, '2 points · Rotate & scale'),
+    (3, '3 points · Affine'),
+    (4, '4 points · Perspective'),
 )
 
 

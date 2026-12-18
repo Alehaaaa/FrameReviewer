@@ -49,10 +49,12 @@ def sidebar_stylesheet():
         QWidget#vcSide QStackedWidget, QWidget#vcSide QScrollArea,
         QWidget#vcSide QWidget#vcPageBody {{ background: transparent;
             border: 0; }}
-        QWidget#vcSide QFrame#vcCard {{ background: {card};
-            border: 1px solid {edge}; border-radius: 3px; }}
-        QWidget#vcSide QLabel#vcCardTitle {{ color: {muted};
-            font-size: 11px; font-weight: 700; }}
+        QWidget#vcSide QFrame#vcSection {{ background: transparent; border: 0; }}
+        QWidget#vcSide QFrame#vcSectionRule {{ background: {edge}; border: 0; }}
+        QWidget#vcSide QFrame#vcSideFooter {{ background: {header};
+            border-top: 1px solid {edge}; }}
+        QWidget#vcSide QLabel#vcCardTitle {{ color: {text};
+            font-size: 12px; font-weight: 600; }}
         QWidget#vcSide QToolButton#vcDisclosure {{ color: {muted};
             font-size: 11px; font-weight: 700; text-align: left;
             border: 0; border-radius: 4px; background: transparent;
@@ -73,6 +75,9 @@ def sidebar_stylesheet():
         QWidget#vcSide QLineEdit:disabled, QWidget#vcSide QSpinBox:disabled,
         QWidget#vcSide QComboBox:disabled {{ color: {subtle};
             background: {bg}; border-color: {edge}; }}
+        QWidget#vcSide QCheckBox,
+        QWidget#vcSide QCheckBox:checked {{ color: {text}; spacing: 7px; }}
+        QWidget#vcSide QCheckBox:disabled {{ color: {subtle}; }}
         QWidget#vcSide QToolButton {{ color: {text};
             border: 1px solid transparent; border-radius: 3px;
             background: transparent; }}

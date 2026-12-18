@@ -71,6 +71,42 @@ class TrackingOverlayTests(unittest.TestCase):
         update()
         self.assertEqual(calls[-1], ())
 
+    def test_cancel_keeps_previous_track_and_resets_the_action(self):
+        from framereviewer.app.window import FrameReviewerWindow
+        calls = []
+        signal = SimpleNamespace(disconnect=lambda: None)
+        job = SimpleNamespace(isRunning=lambda: True, progress=signal,
+                              result=signal, error=signal,
+                              requestInterruption=lambda: calls.append('interrupt'),
+                              stop_now=lambda: calls.append('stop_decoder'))
+        previous = {3: {'status': 'tracked'}}
+        owner = SimpleNamespace(
+            _closed=False, _tracking_job=job, _pending_tracking_quality=None,
+            info=object(), _tracking_available=True, tracking_enabled=True,
+            tracked_quality=previous, track_btn=QtWidgets.QPushButton(),
+            tracking_mode=QtWidgets.QComboBox(), tracking_lbl=QtWidgets.QLabel(),
+            status_lbl=QtWidgets.QLabel(), _task_end=lambda name: calls.append(name),
+            _refresh_artist_tracking_points=lambda: None)
+        owner._set_tracking_running = lambda running: FrameReviewerWindow._set_tracking_running(
+            owner, running)
+        owner._cancel_tracking_job = lambda: FrameReviewerWindow._cancel_tracking_job(owner)
+        owner._set_tracking_running(True)
+        self.assertEqual(owner.track_btn.text(), 'Cancel Tracking')
+        self.assertFalse(owner.tracking_mode.isEnabled())
+
+        # Quality can arrive before geometry; cancelling in between must
+        # not mix observations from two separately measured tracks.
+        FrameReviewerWindow._on_tracking_quality(owner, job, {4: {'lost': True}})
+        self.assertIs(owner.tracked_quality, previous)
+        FrameReviewerWindow._track_or_cancel(owner)
+        self.assertEqual(calls, ['interrupt', 'stop_decoder', 'track'])
+        self.assertIsNone(owner._tracking_job)
+        self.assertIsNone(owner._pending_tracking_quality)
+        self.assertIs(owner.tracked_quality, previous)
+        self.assertEqual(owner.track_btn.text(), 'Track Forward')
+        self.assertTrue(owner.track_btn.isEnabled())
+        self.assertTrue(owner.tracking_mode.isEnabled())
+
     def test_exact_lookup_never_iterates_over_a_dense_track(self):
         from framereviewer.app.window import FrameReviewerWindow
 

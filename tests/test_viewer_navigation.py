@@ -108,6 +108,57 @@ class ViewerNavigationTests(unittest.TestCase):
         difference = self.surface.mapToScene(origin) - QtCore.QPointF(400, 300)
         self.assertLess(difference.manhattanLength(), 5)
 
+    def test_held_notes_reuse_drawing_and_onion_items_until_next_key(self):
+        stroke = {'kind': 'brush', 'color': '#ff6464', 'width': 4, 'opacity': 1,
+                  'points': [(20, 20, 1.), (60, 55, 1.)]}
+        surface = self.surface
+        surface.set_drawing_data({0: [stroke], 3: [], 8: [stroke]})
+        surface.set_onion_skin(True, 1, 1, .4)
+        committed = surface._drawing_items[0]
+        ghosts = tuple(surface._onion_items)
+        labels = []
+        surface.activeAnnotationChanged.connect(lambda key, count: labels.append((key,count)))
+        surface.set_current_frame(1)
+        surface.set_current_frame(2)
+        self.assertIs(surface._drawing_items[0], committed)
+        self.assertEqual(tuple(surface._onion_items), ghosts)
+        self.assertEqual(labels, [(0, 1)])
+        surface.set_current_frame(3)
+        self.assertFalse(surface._drawing_items)
+        self.assertEqual(labels[-1], (3, 0))
+        surface.set_current_frame(2)
+        self.assertTrue(surface._drawing_items)
+        self.assertEqual(labels[-1], (0, 1))
+
+    def test_playlist_filter_and_active_highlight_are_not_file_reads(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from framereviewer.media.playlist import PlaylistPanel, _ACTIVE_ROLE
+
+        panel = PlaylistPanel()
+        self.addCleanup(panel.close)
+        panel.add_paths([])
+        with TemporaryDirectory() as folder:
+            a = Path(folder) / 'Shot A.mov'
+            b = Path(folder) / 'Shot B.mov'
+            a.touch()
+            b.touch()
+            panel.add_paths([str(a), str(b)], emit=False)
+            panel.list.item(1).setSelected(True)
+            ids = panel.source_ids()
+            selected = panel.effective_source_ids()
+            with patch('framereviewer.media.playlist.os.path.exists',
+                       side_effect=AssertionError('UI action rechecked on-disk files')):
+                panel.search.setText('shot b')
+                self.assertTrue(panel.list.item(0).isHidden())
+                self.assertFalse(panel.list.item(1).isHidden())
+                panel.set_active_path(str(a))
+                self.assertTrue(panel.list.item(0).data(_ACTIVE_ROLE))
+                panel.search.clear()
+            self.assertEqual(panel.source_ids(), ids)
+            self.assertEqual(panel.effective_source_ids(), selected)
+
     def test_f_shortcut_fits_inside_reviewer_window(self):
         from importlib import import_module
         from unittest.mock import patch
